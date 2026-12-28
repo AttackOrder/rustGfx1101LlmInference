@@ -11,12 +11,38 @@ No other GGUF models or GPU architectures are supported; every layout, kernel, a
 
 ## Performance (RX 7800 XT, ROCm 7.2)
 
-| Workload | Throughput / Time | Notes |
-| --- | --- | --- |
-| Cold Load + Tile-Major Repack | `2.27–2.33 s` | `7.44 GB` VRAM trunk (`7.67 GB` with MTP) |
-| Single-Token Decode (`--no-mtp`) | **`60.07 tok/s`** | `545–589 GB/s` cold GDDR6 (~94% of hardware peak) |
-| Speculative Decode (`--mtp 3`, Code) | **`107.00 tok/s`** | `79.5%` draft acceptance (`3.39` tok/verify) |
-| Multimodal Vision + Text (`--image` + `--mtp 3`) | **`117.98 tok/s`** | `259.6 ms` ViT encode, `216.0 tok/s` prefill, `92.1%` acceptance |
+All benchmarks below were measured on an **AMD Radeon RX 7800 XT (`gfx1101`, 16 GB GDDR6, `624 GB/s` peak)** running ROCm 7.2 on Windows against `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf` (greedy decoding, HIP Graphs enabled).
+
+For reference, PrismML's ROCm/HIP `llama.cpp` build on Bonsai 2 27B `PQ2_0` measures roughly **`41.9–46.8 tok/s`** for token generation (decode) and **`~316.3 tok/s`** for short prompt processing (prefill), dipping to **`~191–256 tok/s`** during deeper prefills.
+
+### Decode (Token Generation, 128 tokens)
+
+| Workload / Mode | Context | `bonsai-gfx1101` | vs. PrismML `llama.cpp` (`41.9–46.8 tok/s`) | Notes |
+| --- | --- | --- | --- | --- |
+| Technical Prose (`--no-mtp`) | `48 tok` | **`59.69 tok/s`** | **1.28–1.42×** | Single-token decode (~94% of cold GDDR6 peak) |
+| Technical Prose (`--mtp 2`) | `48 tok` | **`78.25 tok/s`** | **1.67–1.87×** | `59.5%` acceptance, `2.19` tok/verify (`--mtp 3`: `76.35 tok/s`) |
+| Rust Code (`--no-mtp`) | `52 tok` | **`59.18 tok/s`** | **1.26–1.41×** | Single-token decode (peaks up to `60.07 tok/s`) |
+| Rust Code (`--mtp 3`) | `52 tok` | **`90.01 tok/s`** | **1.92–2.15×** | `63.6%` acceptance, `2.91` tok/verify (up to `107.0 tok/s` on repetitive code) |
+| Deep-Context Summary (`--no-mtp`) | `2,024 tok` | **`54.51 tok/s`** | **1.16–1.30×** | `-8.7%` vs. short context from 16 Full-Attn KV reads |
+| Deep-Context Summary (`--mtp 3`) | `2,024 tok` | **`80.41 tok/s`** | **1.72–1.92×** | `60.9%` acceptance, `2.83` tok/verify |
+| Multimodal Vision + Text (`--mtp 3`) | `281 tok` | **`117.98 tok/s`** | **2.52–2.82×** | `512×512` image (`259.6 ms` ViT encode, `92.1%` acceptance) |
+
+### Prefill (Prompt Processing) Scaling
+
+| Prompt Length | `--no-mtp` (Trunk WMMA) | `--mtp 3` (Trunk + `blk.64` Catch-Up) | vs. PrismML `llama.cpp` |
+| --- | --- | --- | --- |
+| `48–52 tok` *(sub-chunk)* | `161.2–163.4 tok/s` (`298–318 ms`) | `152.6–172.8 tok/s` (`301–315 ms`) | Under-fills `M = 128` WMMA tile |
+| `153 tok` | `197.4 tok/s` (`775 ms`) | `194.9 tok/s` (`785 ms`) | 1×128 chunk + 25-tok tail |
+| `612 tok` | **`243.1 tok/s`** (`2.52 s`) | `229.1 tok/s` (`2.67 s`) | **~23% slower** than `llama.cpp` peak (`~316.3 tok/s`) |
+| `1,224 tok` | `238.1 tok/s` (`5.14 s`) | `230.3 tok/s` (`5.31 s`) | Flat scaling across depth |
+| `2,024 tok` | **`241.3 tok/s`** (`8.39 s`) | `233.7 tok/s` (`8.66 s`) | Upper end of `llama.cpp` deep prefill (`~191–256 tok/s`) |
+| `2,448 tok` | `238.0 tok/s` (`10.28 s`) | `231.4 tok/s` (`10.58 s`) | Upper end of `llama.cpp` deep prefill (`~191–256 tok/s`) |
+| `3,978 tok` (`-c 8192`) | **`235.3 tok/s`** (`16.91 s`) | `225.2 tok/s` (`17.67 s`) | Only `-3.2%` drop from 612 → 3,978 tokens |
+
+- **Cold Load + Tile-Major Repack**: `2.30–2.34 s` (`7.44 GB` VRAM trunk / `7.67 GB` with `blk.64` MTP).
+- **Vision Encode (`mmproj-BF16`, 512×512)**: `259.6 ms` (27-layer BF16 WMMA ViT + 2×2 spatial merger).
+
+> **Takeaway:** `bonsai-gfx1101` substantially outperforms `llama.cpp` on **decode** (**1.3–1.4×** single-token, **1.7–2.8×** with MTP) by saturating GDDR6 bandwidth via Wave32 tile-major `PQ2_0` repacking, zero-spill FP16 bit-trick dequantization, and HIP Graph replay. On **short prefill**, its `M = 128` WMMA kernel (`243.1 tok/s`, `~18.7 TFLOPS`) trails `llama.cpp`'s peak (`~316.3 tok/s`) by ~23%, but holds **nearly flat at `235–241 tok/s` out to 4K tokens** — matching or exceeding `llama.cpp`'s deeper-prefill throughput (`~191–256 tok/s`). Enabling `--mtp 3` adds only **~3–6%** prefill overhead for `blk.64` KV catch-up.
 
 ---
 
@@ -28,6 +54,7 @@ No other GGUF models or GPU architectures are supported; every layout, kernel, a
 - **Hybrid 48 Gated DeltaNet + 16 Full Attention Trunk**: Single-pass register-resident GDN recurrence, IMROPE (`[11, 11, 10, 0]`), fused Conv1D+SiLU+L2Norm, and FP16 KV cache.
 - **Native MTP Speculative Decoding + HIP Graphs**: `blk.64` Q4_0 drafter with `p + 1` RoPE alignment, GDN rollback snapshots, and full decode-step HIP Graph capture/replay using a device-side `kv_pos_dev` pointer.
 - **Multimodal BF16 Vision Encoder**: 27-layer BF16 WMMA ViT, temporal patch fusion, bilinear `48×48` positional embedding resize, 2D RoPE, 2×2 spatial merger, and 3D M-RoPE injection.
+- **OpenAI-Compatible Agent HTTP Server (`--serve`)**: Zero-async `TcpListener` server exposing `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`, with SSE streaming, exact Qwen3.5 `<think>` + `<tool_call>` XML/JSON parsing, multimodal `image_url` data URLs, and **in-place KV + Gated DeltaNet + MTP prefix caching** across multi-turn agent loops.
 
 ---
 
@@ -65,6 +92,19 @@ cargo build --release
 .\target\release\bonsai-gfx1101.exe --image path\to\photo.png --mtp 3 -p "Describe this image in detail."
 ```
 
+### OpenAI-Compatible HTTP Server (For Agents)
+```powershell
+# Start server on 127.0.0.1:8080 (default ctx=8192, max_tokens=2048, MTP=2)
+.\target\release\bonsai-gfx1101.exe --serve 127.0.0.1:8080 --mtp 3
+
+# With multimodal vision support enabled
+.\target\release\bonsai-gfx1101.exe --serve 127.0.0.1:8080 --mtp 3 --mmproj Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf
+```
+Point any OpenAI-compatible agent harness (Cline, Roo Code, OpenCode, Aider, Python `openai` SDK, etc.) at `http://127.0.0.1:8080/v1` with model `Ternary-Bonsai-2.5-27B`:
+- **Endpoints**: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`
+- **Tool Calling**: Formats `tools` in Ternary-Bonsai-2.5's native Qwen3.5 XML `<tool_call>` template and parses emitted tool calls back into standard OpenAI `tool_calls` (streaming SSE and non-streaming) with JSON-schema type coercion.
+- **Prefix Caching**: Reuses KV cache, Gated DeltaNet recurrent states, and MTP KV cache in-place whenever a new turn extends the previous prompt prefix (eliminating reload and history re-prefill between tool steps).
+
 ### Verification & Profiling
 ```powershell
 # Verify GPU PQ2_0 GEMV/WMMA, FWHT, and kernel math against CPU references
@@ -84,14 +124,15 @@ cargo build --release
 | `--max-pixels <N>` | `589824` (`768×768`) | Max resized pixel budget for vision encoding |
 | `-p, --prompt <text>` | *(built-in)* | User prompt |
 | `--system <text>` | — | Optional system prompt |
-| `-n, --max-tokens <N>` | `256` | Maximum tokens to generate |
-| `-c, --ctx-len <N>` | `4096` | KV cache capacity |
+| `-n, --max-tokens <N>` | `256` (`2048` server) | Maximum tokens to generate |
+| `-c, --ctx-len <N>` | `4096` (`8192` server) | KV cache capacity |
 | `--temp <F>` | `0.0` | Sampling temperature (`0.0` = greedy; MTP currently requires greedy) |
 | `--top-k`, `--top-p`, `--min-p`, `--seed` | `20`, `0.95`, `0.05`, `42` | Sampling parameters when `--temp > 0` |
 | `--mtp <K>` / `--no-mtp` | `2` | MTP speculative draft steps (`0..4`) |
 | `--no-graph` | enabled | Disable HIP Graph capture/replay |
 | `--think` | off | Enable `<think>` reasoning block |
 | `--raw` | off | Send prompt verbatim without chat template |
+| `--serve [HOST:PORT]` | `127.0.0.1:8080` | Start OpenAI-compatible HTTP server (`--host` / `--port` also supported) |
 | `--self-test` / `--profile` / `--bench` | off | Kernel tests, microbenchmarks, and detailed timing breakdown |
 
 ---

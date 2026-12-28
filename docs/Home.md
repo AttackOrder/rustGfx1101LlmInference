@@ -18,11 +18,12 @@ A specialized, `gfx1101`-native (AMD RDNA3 / Radeon RX 7800 XT) Rust LLM & VLM i
 - `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf` (7.49 GB, `qwen35` 64-layer hybrid Gated DeltaNet + Full Attention + `blk.64` Q4_0 MTP draft head)
 - `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` (931 MB, `qwen3vl_merger` 27-layer BF16 Vision Transformer)
 
-> [!abstract] Headline Performance (RX 7800 XT, ROCm 7.2)
-> - **Cold Load + Tile-Major Repack**: `2.27–2.33 s` (`7.44 GB` VRAM trunk / `7.67 GB` w/ MTP)
-> - **Single-Token Decode (`--no-mtp`)**: ==`60.07 tok/s`== (`545–589 GB/s` cold GDDR6, ~94% of hardware peak)
-> - **MTP Speculative Decode (`--mtp 3`, Code)**: ==`107.00 tok/s`== (`79.5%` acceptance, `3.39` tok/verify)
-> - **Multimodal Vision + Text (`--image` + `--mtp 3`)**: ==`117.98 tok/s`== (`259.6 ms` ViT encode, `216.0 tok/s` prefill, `92.1%` acceptance)
+> [!abstract] Headline Performance (RX 7800 XT, ROCm 7.2) vs. PrismML `llama.cpp`
+> - **Cold Load + Tile-Major Repack**: `2.30–2.34 s` (`7.44 GB` VRAM trunk / `7.67 GB` w/ MTP)
+> - **Decode — Single-Token (`--no-mtp`)**: ==`59.2–60.1 tok/s`== short ctx / `54.5 tok/s` at `2K` ctx *(vs. `~41.9–46.8 tok/s` in `llama.cpp`)*
+> - **Decode — MTP Speculative (`--mtp 2/3`)**: ==`78.3 tok/s`== prose · ==`90.0–107.0 tok/s`== code · ==`80.4 tok/s`== at `2K` ctx · ==`117.98 tok/s`== vision+text
+> - **Prefill (Prompt Processing)**: ==`243.1 tok/s`== (`612 tok`) → ==`235.3 tok/s`== (`3,978 tok`, only `-3.2%` drop; `225–234 tok/s` w/ `--mtp 3`) *(vs. `~316.3 tok/s` short / `~191–256 tok/s` deep in `llama.cpp`)*
+> - **Vision Encode (`mmproj-BF16`, 512×512)**: `259.6 ms`
 
 ---
 

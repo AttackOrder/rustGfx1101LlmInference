@@ -162,6 +162,27 @@ impl VisionEncoder {
     ) -> Result<EncodedImage, String> {
         let img = image::open(img_path.as_ref())
             .map_err(|e| format!("Failed to open image {}: {e}", img_path.as_ref().display()))?;
+        self.encode_dynamic_image(hip, img, max_pixels)
+    }
+
+    /// Decode, preprocess, and encode in-memory image bytes (e.g. from OpenAI data URLs).
+    pub fn encode_image_bytes(
+        &self,
+        hip: &HipContext,
+        bytes: &[u8],
+        max_pixels: usize,
+    ) -> Result<EncodedImage, String> {
+        let img = image::load_from_memory(bytes)
+            .map_err(|e| format!("Failed to decode image bytes: {e}"))?;
+        self.encode_dynamic_image(hip, img, max_pixels)
+    }
+
+    fn encode_dynamic_image(
+        &self,
+        hip: &HipContext,
+        img: image::DynamicImage,
+        max_pixels: usize,
+    ) -> Result<EncodedImage, String> {
         let (orig_w, orig_h) = (img.width(), img.height());
         let (target_w, target_h) = Self::smart_resize(orig_w, orig_h, 56 * 56, max_pixels);
         let rgb = img

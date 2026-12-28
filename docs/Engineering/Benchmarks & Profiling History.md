@@ -16,6 +16,39 @@ Back to [[Home]] | See also: [[Design Decisions]], [[PQ2_0 Quantization & Tile L
 
 ---
 
+## 0. Decode vs. Prefill Benchmark Suite (vs. PrismML ROCm/HIP `llama.cpp`)
+
+Baseline reference: PrismML's ROCm/HIP `llama.cpp` build on Bonsai 2 27B `PQ2_0` measures **`~41.9–46.8 tok/s`** for token generation (decode) and **`~316.3 tok/s`** for short prompt processing (prefill), dipping to **`~191–256 tok/s`** during deeper prefills.
+
+### 0.1 Decode (Token Generation, 128 tokens, Greedy + HIP Graph)
+
+| Workload | Context | `--no-mtp` | `--mtp 2` | `--mtp 3` | Speedup vs. `llama.cpp` (`41.9–46.8 tok/s`) |
+|---|---|---|---|---|---|
+| **Technical Prose** | `48 tok` | **`59.69 tok/s`** | ==**`78.25 tok/s`**== (`59.5%` acc, `2.19` tok/v) | `76.35 tok/s` (`50.3%` acc, `2.51` tok/v) | **1.28–1.42×** (`--no-mtp`) / **1.67–1.87×** (`--mtp 2`) |
+| **Rust Code** | `52 tok` | **`59.18 tok/s`** *(peak `60.07`)* | `89.39 tok/s` (`74.5%` acc, `2.49` tok/v) | ==**`90.01 tok/s`**== (`63.6%` acc, `2.91` tok/v)<br>*(up to `107.0 tok/s` on repetitive code)* | **1.26–1.41×** (`--no-mtp`) / **1.92–2.15×** (`--mtp 3`) |
+| **Deep-Context Summary** | `2,024 tok` | **`54.51 tok/s`** | — | ==**`80.41 tok/s`**== (`60.9%` acc, `2.83` tok/v) | **1.16–1.30×** (`--no-mtp`) / **1.72–1.92×** (`--mtp 3`) |
+| **Vision + Text (512×512)** | `281 tok` | `~59–60 tok/s` | — | ==**`117.98 tok/s`**== (`92.1%` acc) | **2.52–2.82×** (`--mtp 3`) |
+
+> [!note] Deep-Context Decode Scaling (`48 -> 2,024 tok`)
+> Single-token decode dips `-8.7%` (`59.69 -> 54.51 tok/s`) at `2K` context due to single-wave `full_attn_flash` KV reads across the 16 Full-Attention layers (no Split-K or GQA KV sharing yet — see [[Bugs & Known Limitations]]). Even at `2K` context, `--no-mtp` remains **1.16–1.30×** faster than `llama.cpp`, and `--mtp 3` sustains **`80.41 tok/s`**.
+
+### 0.2 Prefill (Prompt Processing) Depth Sweep
+
+| Prompt Length | `--no-mtp` (Trunk WMMA) | `--mtp 3` (Trunk + `blk.64` Catch-Up) | MTP Catch-Up Overhead | Comparison vs. PrismML `llama.cpp` |
+|---|---|---|---|---|
+| `48–52 tok` | `161.2–163.4 tok/s` (`298–318 ms`) | `152.6–172.8 tok/s` (`301–315 ms`) | `~0–5%` | Sub-chunk (`< 128`), under-fills 64×64 WMMA |
+| `153 tok` | `197.4 tok/s` (`774.9 ms`) | `194.9 tok/s` (`784.9 ms`) | `-1.3%` | 1×128 chunk + 25-tok tail |
+| `612 tok` | ==**`243.1 tok/s`**== (`2,517.8 ms`) | `229.1 tok/s` (`2,671.6 ms`) | `-5.8%` | **~23% slower** than `llama.cpp` short peak (`~316.3 tok/s`) |
+| `1,224 tok` | `238.1 tok/s` (`5,141.6 ms`) | `230.3 tok/s` (`5,313.8 ms`) | `-3.3%` | Flat scaling across depth |
+| `2,024 tok` | ==**`241.3 tok/s`**== (`8,386.2 ms`) | `233.7 tok/s` (`8,659.5 ms`) | `-3.1%` | Upper end of `llama.cpp` deep prefill (`~191–256 tok/s`) |
+| `2,448 tok` | `238.0 tok/s` (`10,284.8 ms`) | `231.4 tok/s` (`10,577.2 ms`) | `-2.8%` | Upper end of `llama.cpp` deep prefill (`~191–256 tok/s`) |
+| `3,978 tok` (`-c 8192`) | ==**`235.3 tok/s`**== (`16,907.1 ms`) | `225.2 tok/s` (`17,666.8 ms`) | `-4.3%` | Only `-3.2%` drop from `612 -> 3,978` tokens |
+
+> [!tip] Why Prefill Stays Nearly Flat Out to 4K Context
+> Although `bonsai-gfx1101`'s `M = 128` WMMA kernel (`~18.7 TFLOPS`) peaks ~23% below `llama.cpp`'s short-prompt prefill (`243.1` vs `316.3 tok/s`), throughput drops by only **3.2%** from `612` to `3,978` tokens (`243.1 -> 235.3 tok/s`). Because 48/64 layers are linear-time Gated DeltaNet with register-resident recurrence and the 16 Full-Attention layers run tiled FlashAttention, deeper prefills sit squarely in the top half of `llama.cpp`'s `191–256 tok/s` deep-prefill range.
+
+---
+
 ## 1. Optimization Progression (27B Model End-to-End)
 
 | Iteration | Key Change | Decode `--no-mtp` | Decode `--mtp 2/3` | Vision + Prefill (281 tok) |

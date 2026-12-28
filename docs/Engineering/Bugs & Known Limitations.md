@@ -46,9 +46,9 @@ Back to [[Home]] | See also: [[Tradeoffs]], [[Design Decisions]]
 >
 > Additionally, `q4_0_gemv_batch` loops sequentially over `m = 0..M-1` per row rather than using a tiled GEMM, making large-prompt MTP catch-up noticeably slower (`~50 ms` per 128 tokens) than trunk WMMA prefill.
 
-### 7. `BonsaiState` Missing `reset()` & Multi-Turn Support
-> [!warning] `src/model.rs` (`BonsaiState`)
-> After the HIP Graph refactor, `BonsaiState::reset()` was removed and `main.rs` only runs a single prompt per invocation. Every new prompt currently pays the `~2.3 s` model load + repack cost.
+### 7. One-Shot CLI Mode Still Reloads Per Invocation
+> [!note] Resolved in `--serve` mode (`src/server.rs`, `BonsaiState::reset()`)
+> `BonsaiState::reset()` and persistent OpenAI HTTP serving (`--serve`) with in-place KV + GDN + MTP prefix caching are now implemented. Standalone one-shot CLI invocations without `--serve` still pay the `~2.3 s` load + repack per run.
 
 ---
 
@@ -85,5 +85,5 @@ Back to [[Home]] | See also: [[Tradeoffs]], [[Design Decisions]]
 - [ ] Buffer incomplete UTF-8 byte sequences in `emit_token`
 - [ ] Split `blk.64` `Q` vs `K+V` projections so KV-only MTP catch-up skips `Q` (6× faster catch-up)
 - [ ] Implement Split-K GQA-grouped `full_attn_flash` for `16K–64K` long-context speed
-- [ ] Add interactive REPL / HTTP server mode so the `2.3 s` load is paid once
+- [x] Add OpenAI-compatible HTTP server (`--serve`) with persistent VRAM weights, `BonsaiState::reset()`, `<tool_call>` parsing, and in-place KV + GDN + MTP prefix caching
 - [ ] Implement stochastic rejection sampling so MTP works with `--temp > 0`

@@ -394,6 +394,16 @@ impl BonsaiState {
         })
     }
 
+    pub fn reset(&mut self, hip: &HipContext) -> Result<(), String> {
+        self.kv_pos = 0;
+        self.mtp_kv_pos = 0;
+        for i in 0..48 {
+            hip.memset(&self.gdn_conv_states[i], 0)?;
+            hip.memset(&self.gdn_ssm_states[i], 0)?;
+        }
+        hip.sync()
+    }
+
     pub fn rollback_gdn_to_slot(&self, hip: &HipContext, slot: usize) -> Result<(), String> {
         let conv_bytes = SSM_CONV_DIM * (SSM_CONV_K - 1) * 4;
         let ssm_bytes = SSM_DT_RANK * SSM_STATE_SIZE * SSM_STATE_SIZE * 4;

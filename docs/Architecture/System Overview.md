@@ -23,7 +23,8 @@ Back to [[Home]] | Visual map: [[Architecture.canvas]]
 4. **Qwen3.5 BPE tokenization & 3D M-RoPE scheduling** (`src/tokenizer.rs`, `src/main.rs`): Formats prompts in Qwen3.5 `<|im_start|>` chat format, expands `<|image_pad|>` into the visual token grid, and computes `(t, h, w)` 3D M-RoPE coordinates.
 5. **Hybrid 64-layer inference** (`src/model.rs`, `kernels/bonsai_gfx1101.hip`): Executes 48 Gated DeltaNet recurrent layers and 16 Full Attention layers with fused Fast Walsh-Hadamard Transforms, FP16 KV caches, and HIP Graph capture/replay.
 6. **Multi-Token Prediction (MTP) speculative decoding**: Uses `blk.64` (`Q4_0` dense attention drafter) to propose `1–4` draft tokens per step, verifies `[anchor, d_0, ..., d_{k-1}]` in a single batched trunk HIP Graph pass, and rolls back Gated DeltaNet + KV state cleanly on partial acceptance.
-7. **Verification & profiling**: Includes `--self-test` (checks every custom `gfx1101` kernel against CPU FP32 reference to `10^-6`) and `--profile` (microbenchmarks real 27B shapes in µs, GB/s, and TFLOPS).
+7. **OpenAI-compatible HTTP server** (`src/server.rs`): Exposes `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health` over `std::net::TcpListener`, with SSE streaming, exact Qwen3.5 `<think>` + `<tool_call>` parsing, multimodal `image_url` support, and in-place KV + Gated DeltaNet + MTP prefix caching across multi-turn agent loops.
+8. **Verification & profiling**: Includes `--self-test` (checks every custom `gfx1101` kernel against CPU FP32 reference to `10^-6`) and `--profile` (microbenchmarks real 27B shapes in µs, GB/s, and TFLOPS).
 
 ---
 
@@ -31,7 +32,7 @@ Back to [[Home]] | Visual map: [[Architecture.canvas]]
 
 | File | Role | Key Responsibilities |
 |---|---|---|
-| `Cargo.toml` | Crate manifest | Minimal deps: `memmap2`, `rayon`, `libloading`, `half`, `image` |
+| `Cargo.toml` | Crate manifest | Minimal deps: `memmap2`, `rayon`, `libloading`, `half`, `image`, `serde`, `serde_json`, `base64` |
 | `build.rs` | AOT kernel build | Invokes ROCm `clang++.exe --cuda-device-only --offload-arch=gfx1101 -O3 -ffast-math` to emit `$OUT_DIR/bonsai_gfx1101.hsaco` |
 | `kernels/bonsai_gfx1101.hip` | GPU ISA kernels | 22 hand-tuned Wave32 kernels: `PQ2_0` GEMV/WMMA, `Q4_0` GEMV, `BF16` WMMA, FWHT-1024, GDN, FlashAttention, ViT |
 | `src/hip.rs` | HIP FFI wrapper | Dynamic `amdhip64_7.dll` loader, RAII `DeviceBuf` / `PinnedBuf` / `HipGraphExec`, kernel launch helpers |
@@ -41,7 +42,8 @@ Back to [[Home]] | Visual map: [[Architecture.canvas]]
 | `src/vision.rs` | Vision encoder | `VisionEncoder` (`qwen3vl_merger`), smart resize, temporal patch sum, bilinear pos-embd, 27-layer ViT |
 | `src/tokenizer.rs` | Tokenizer | Qwen3.5 pre-tokenizer state machine, GPT-2 byte-level BPE, special tokens, chat template |
 | `src/sampler.rs` | Sampler | Greedy argmax, temperature, top-k, top-p, min-p, Xorshift64 RNG |
-| `src/main.rs` | CLI & driver | Argument parsing, prefill chunking, MTP loop, `--self-test`, `--profile`, `--bench` |
+| `src/server.rs` | HTTP server | OpenAI-compatible `/v1/chat/completions` & `/v1/completions`, SSE streaming, `<tool_call>` parser, in-place KV+GDN+MTP prefix cache |
+| `src/main.rs` | CLI & driver | Argument parsing, `--serve` launch, prefill chunking, MTP loop, `--self-test`, `--profile`, `--bench` |
 
 ---
 

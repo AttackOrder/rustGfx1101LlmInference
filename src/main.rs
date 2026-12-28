@@ -3,6 +3,7 @@ mod hip;
 mod model;
 mod repack;
 mod sampler;
+mod server;
 mod tokenizer;
 mod vision;
 
@@ -45,6 +46,9 @@ struct CliArgs {
     profile: bool,
     bench: bool,
     max_pixels: usize,
+    serve_addr: Option<String>,
+    ctx_len_set: bool,
+    max_tokens_set: bool,
 }
 
 fn parse_args() -> CliArgs {
@@ -69,6 +73,9 @@ fn parse_args() -> CliArgs {
         profile: false,
         bench: false,
         max_pixels: 768 * 768,
+        serve_addr: None,
+        ctx_len_set: false,
+        max_tokens_set: false,
     };
 
     let args: Vec<String> = std::env::args().collect();
@@ -103,10 +110,12 @@ fn parse_args() -> CliArgs {
             "-n" | "--max-tokens" => {
                 i += 1;
                 cfg.max_tokens = args[i].parse().expect("invalid --max-tokens");
+                cfg.max_tokens_set = true;
             }
             "-c" | "--ctx-len" => {
                 i += 1;
                 cfg.ctx_len = args[i].parse().expect("invalid --ctx-len");
+                cfg.ctx_len_set = true;
             }
             "--temp" => {
                 i += 1;
@@ -160,6 +169,34 @@ fn parse_args() -> CliArgs {
                 i += 1;
                 cfg.max_pixels = args[i].parse().expect("invalid --max-pixels");
             }
+            "--serve" => {
+                if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    i += 1;
+                    cfg.serve_addr = Some(args[i].clone());
+                } else {
+                    cfg.serve_addr = Some("127.0.0.1:8080".to_string());
+                }
+            }
+            "--port" => {
+                i += 1;
+                let port = &args[i];
+                let host = cfg
+                    .serve_addr
+                    .as_deref()
+                    .and_then(|a| a.rsplit_once(':').map(|(h, _)| h))
+                    .unwrap_or("127.0.0.1");
+                cfg.serve_addr = Some(format!("{host}:{port}"));
+            }
+            "--host" => {
+                i += 1;
+                let host = &args[i];
+                let port = cfg
+                    .serve_addr
+                    .as_deref()
+                    .and_then(|a| a.rsplit_once(':').map(|(_, p)| p))
+                    .unwrap_or("8080");
+                cfg.serve_addr = Some(format!("{host}:{port}"));
+            }
             "-h" | "--help" => {
                 println!(
                     "bonsai-gfx1101 — gfx1101-native Rust engine for Ternary-Bonsai-2.5-27B (PQ2_0 + MTP + mmproj BF16)\n\
@@ -169,14 +206,17 @@ fn parse_args() -> CliArgs {
                      \t--image <path>           Input image (enables vision encoder)\n\
                      \t-p, --prompt <text>      User prompt\n\
                      \t--system <text>          System prompt\n\
-                     \t-n, --max-tokens <N>     Tokens to generate (default: 256)\n\
-                     \t-c, --ctx-len <N>        KV cache capacity (default: 4096)\n\
+                     \t-n, --max-tokens <N>     Tokens to generate (default: 256 CLI, 2048 server)\n\
+                     \t-c, --ctx-len <N>        KV cache capacity (default: 4096 CLI, 8192 server)\n\
                      \t--temp <F>               Temperature (0 = greedy, default: 0.0)\n\
-                     \t--mtp <K>                MTP speculative draft steps 0..4 (default: 3)\n\
+                     \t--mtp <K>                MTP speculative draft steps 0..4 (default: 2)\n\
                      \t--no-mtp                 Disable MTP speculative decoding\n\
                      \t--no-graph               Disable HIP Graph capture/replay\n\
                      \t--think                  Enable <think> reasoning block\n\
                      \t--raw                    Send prompt verbatim without chat template\n\
+                     \t--serve [HOST:PORT]      Start OpenAI-compatible HTTP server (default: 127.0.0.1:8080)\n\
+                     \t--host <ADDR>            HTTP server bind host (implies --serve)\n\
+                     \t--port <PORT>            HTTP server bind port (implies --serve)\n\
                      \t--self-test              Run GPU kernel math verification tests\n\
                      \t--profile                Microbenchmark PQ2_0/BF16 kernels on gfx1101\n\
                      \t--bench                  Print detailed prefill/decode/MTP timings"
@@ -433,6 +473,37 @@ fn main() -> Result<(), String> {
         (free_b.saturating_sub(free_after)) as f64 / 1e9,
         free_after as f64 / 1e9
     );
+
+    // 1b. OpenAI-compatible HTTP Server mode (--serve)
+    if let Some(bind_addr) = args.serve_addr {
+        let vision = if let Some(ref mm_path) = args.mmproj_path {
+            let tv_load = Instant::now();
+            let vit = VisionEncoder::load(&hip, mm_path)?;
+            eprintln!(
+                "[vision] Loaded {} in {:.1} ms",
+                mm_path,
+                tv_load.elapsed().as_secs_f64() * 1000.0
+            );
+            Some(vit)
+        } else {
+            None
+        };
+        let srv_cfg = server::ServerConfig {
+            bind_addr,
+            ctx_len: if args.ctx_len_set { args.ctx_len } else { 8192 },
+            default_max_tokens: if args.max_tokens_set { args.max_tokens } else { 2048 },
+            default_temp: args.temperature,
+            default_top_k: args.top_k,
+            default_top_p: args.top_p,
+            default_min_p: args.min_p,
+            default_seed: args.seed,
+            mtp_draft: args.mtp_draft,
+            use_graph: args.use_graph,
+            default_thinking: args.enable_thinking,
+            max_pixels: args.max_pixels,
+        };
+        return server::run_server(hip, model, tok, vision, srv_cfg);
+    }
 
     // 2. Optional Vision Encoder (mmproj-BF16)
     let encoded_img = if let Some(ref img_path) = args.image_path {

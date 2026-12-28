@@ -1,0 +1,2237 @@
+//! OpenAI-compatible HTTP server (`--serve`) for `bonsai-gfx1101`.
+//!
+//! Supports:
+//! - `GET  /health`
+//! - `GET  /v1/models`
+//! - `POST /v1/chat/completions` (streaming SSE & non-streaming, Qwen3.5 `<think>` + `<tool_call>`,
+//!   multimodal `image_url` data URLs / local paths)
+//! - `POST /v1/completions` (raw prompt completions, streaming & non-streaming)
+//! - In-place KV + Gated DeltaNet + MTP prefix caching across multi-turn agent loops.
+
+use crate::hip::HipContext;
+use crate::model::{
+    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, argmax_logits_gpu, decode_step_m1,
+    forward_mtp_step, forward_trunk_from_x, launch_embed_tokens, verify_batch_mtp,
+};
+use crate::sampler::{Sampler, SamplerConfig};
+use crate::tokenizer::Tokenizer;
+use crate::vision::{EncodedImage, VisionEncoder};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MODEL_ID: &str = "Ternary-Bonsai-2.5-27B";
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MB (for base64 images)
+
+pub struct ServerConfig {
+    pub bind_addr: String,
+    pub ctx_len: usize,
+    pub default_max_tokens: usize,
+    pub default_temp: f32,
+    pub default_top_k: usize,
+    pub default_top_p: f32,
+    pub default_min_p: f32,
+    pub default_seed: u64,
+    pub mtp_draft: usize,
+    pub use_graph: bool,
+    pub default_thinking: bool,
+    pub max_pixels: usize,
+}
+
+struct PrefixCache {
+    tokens: Vec<u32>,
+    mtp_active: bool,
+    mtp_h_saved: usize,
+}
+
+impl PrefixCache {
+    fn empty() -> Self {
+        Self {
+            tokens: Vec::new(),
+            mtp_active: false,
+            mtp_h_saved: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tokens.clear();
+        self.mtp_active = false;
+        self.mtp_h_saved = 0;
+    }
+}
+
+pub fn run_server(
+    hip: HipContext,
+    model: BonsaiModel,
+    tok: Tokenizer,
+    vision: Option<VisionEncoder>,
+    cfg: ServerConfig,
+) -> Result<(), String> {
+    let enable_mtp_alloc = model.mtp.is_some() && cfg.mtp_draft > 0;
+    let max_batch = 128usize;
+    let mut state = BonsaiState::new(&hip, cfg.ctx_len, max_batch, enable_mtp_alloc)?;
+    let mut cache = PrefixCache::empty();
+    let mut req_counter: u64 = 1;
+
+    let listener = TcpListener::bind(&cfg.bind_addr)
+        .map_err(|e| format!("Failed to bind HTTP server to {}: {e}", cfg.bind_addr))?;
+
+    eprintln!(
+        "[server] Listening on http://{} (model={}, ctx={}, mtp={}, graph={}, vision={})",
+        cfg.bind_addr,
+        MODEL_ID,
+        cfg.ctx_len,
+        if enable_mtp_alloc { cfg.mtp_draft } else { 0 },
+        cfg.use_graph,
+        vision.is_some()
+    );
+    eprintln!("[server] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions");
+
+    for incoming in listener.incoming() {
+        let mut stream = match incoming {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[server] accept error: {e}");
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
+
+        let req = match read_http_request(&mut stream) {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(e) => {
+                let _ = write_json_error(&mut stream, 400, "invalid_request_error", &e);
+                continue;
+            }
+        };
+
+        let path = req.path.split('?').next().unwrap_or(&req.path);
+        match (req.method.as_str(), path) {
+            ("OPTIONS", _) => {
+                let _ = write_cors_preflight(&mut stream);
+            }
+            ("GET", "/health") => {
+                let body = json!({
+                    "status": "ok",
+                    "model": MODEL_ID,
+                    "ctx_len": cfg.ctx_len,
+                    "vision": vision.is_some(),
+                    "mtp": if enable_mtp_alloc { cfg.mtp_draft } else { 0 }
+                });
+                let _ = write_json_response(&mut stream, 200, &body);
+            }
+            ("GET", "/v1/models") | ("GET", "/models") => {
+                let body = json!({
+                    "object": "list",
+                    "data": [{
+                        "id": MODEL_ID,
+                        "object": "model",
+                        "created": unix_timestamp(),
+                        "owned_by": "local",
+                        "context_window": cfg.ctx_len
+                    }]
+                });
+                let _ = write_json_response(&mut stream, 200, &body);
+            }
+            ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
+                let id = format!("chatcmpl-bonsai-{req_counter}");
+                req_counter += 1;
+                if let Err((status, msg)) = handle_chat_completions(
+                    &mut stream,
+                    &req.body,
+                    &id,
+                    &hip,
+                    &model,
+                    &tok,
+                    vision.as_ref(),
+                    &mut state,
+                    &mut cache,
+                    &cfg,
+                ) {
+                    let _ = write_json_error(&mut stream, status, "invalid_request_error", &msg);
+                }
+            }
+            ("POST", "/v1/completions") | ("POST", "/completions") => {
+                let id = format!("cmpl-bonsai-{req_counter}");
+                req_counter += 1;
+                if let Err((status, msg)) = handle_completions(
+                    &mut stream,
+                    &req.body,
+                    &id,
+                    &hip,
+                    &model,
+                    &tok,
+                    &mut state,
+                    &mut cache,
+                    &cfg,
+                ) {
+                    let _ = write_json_error(&mut stream, status, "invalid_request_error", &msg);
+                }
+            }
+            (_, "/v1/chat/completions" | "/chat/completions" | "/v1/completions" | "/completions") => {
+                let _ = write_json_error(&mut stream, 405, "invalid_request_error", "Method not allowed");
+            }
+            _ => {
+                let _ = write_json_error(
+                    &mut stream,
+                    404,
+                    "not_found_error",
+                    &format!("Unknown endpoint: {} {}", req.method, req.path),
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// HTTP/1.1 Framing
+// ============================================================================
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, String> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| format!("clone stream: {e}"))?);
+    let mut request_line = String::new();
+    let n = reader
+        .read_line(&mut request_line)
+        .map_err(|e| format!("read request line: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    if parts.len() < 2 {
+        return Err("Malformed HTTP request line".to_string());
+    }
+    let method = parts[0].to_uppercase();
+    let path = parts[1].to_string();
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    loop {
+        let mut line = String::new();
+        let bytes = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read header: {e}"))?;
+        if bytes == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    if let Some(expect) = headers.get("expect") {
+        if expect.eq_ignore_ascii_case("100-continue") {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = stream.flush();
+        }
+    }
+
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+
+    let mut body = Vec::new();
+    if is_chunked {
+        loop {
+            let mut size_line = String::new();
+            reader
+                .read_line(&mut size_line)
+                .map_err(|e| format!("read chunk size: {e}"))?;
+            let hex_part = size_line.trim().split(';').next().unwrap_or("");
+            let chunk_size = usize::from_str_radix(hex_part, 16)
+                .map_err(|_| format!("Invalid chunk size: {hex_part}"))?;
+            if chunk_size == 0 {
+                let mut trailer = String::new();
+                let _ = reader.read_line(&mut trailer);
+                break;
+            }
+            if body.len() + chunk_size > MAX_HTTP_BODY_BYTES {
+                return Err("Request body exceeds 64 MB limit".to_string());
+            }
+            let start = body.len();
+            body.resize(start + chunk_size, 0);
+            reader
+                .read_exact(&mut body[start..])
+                .map_err(|e| format!("read chunk body: {e}"))?;
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+    } else if let Some(cl_str) = headers.get("content-length") {
+        let cl: usize = cl_str
+            .parse()
+            .map_err(|_| format!("Invalid Content-Length: {cl_str}"))?;
+        if cl > MAX_HTTP_BODY_BYTES {
+            return Err("Request body exceeds 64 MB limit".to_string());
+        }
+        body.resize(cl, 0);
+        if cl > 0 {
+            reader
+                .read_exact(&mut body)
+                .map_err(|e| format!("read body: {e}"))?;
+        }
+    }
+
+    Ok(Some(HttpRequest { method, path, body }))
+}
+
+fn status_text(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        _ => "Error",
+    }
+}
+
+fn write_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
+    let resp = "HTTP/1.1 204 No Content\r\n\
+                Access-Control-Allow-Origin: *\r\n\
+                Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+                Connection: close\r\n\r\n";
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+fn write_json_response(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let header = format!(
+        "HTTP/1.1 {} {}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Connection: close\r\n\r\n",
+        status,
+        status_text(status),
+        payload.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&payload)?;
+    stream.flush()
+}
+
+fn write_json_error(
+    stream: &mut TcpStream,
+    status: u16,
+    err_type: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    let body = json!({
+        "error": {
+            "message": message,
+            "type": err_type,
+            "code": Value::Null
+        }
+    });
+    write_json_response(stream, status, &body)
+}
+
+fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
+    let header = "HTTP/1.1 200 OK\r\n\
+                  Content-Type: text/event-stream; charset=utf-8\r\n\
+                  Cache-Control: no-cache\r\n\
+                  Access-Control-Allow-Origin: *\r\n\
+                  Connection: close\r\n\r\n";
+    stream.write_all(header.as_bytes())?;
+    stream.flush()
+}
+
+fn write_sse_data(stream: &mut TcpStream, data: &Value) -> std::io::Result<()> {
+    let s = serde_json::to_string(data).unwrap_or_else(|_| "{}".to_string());
+    stream.write_all(b"data: ")?;
+    stream.write_all(s.as_bytes())?;
+    stream.write_all(b"\n\n")?;
+    stream.flush()
+}
+
+fn write_sse_done(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(b"data: [DONE]\n\n")?;
+    stream.flush()
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ============================================================================
+// OpenAI Request / Response Types
+// ============================================================================
+
+#[derive(Deserialize)]
+struct ChatCompletionsReq {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    stop: Option<StopParam>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+}
+
+#[derive(Deserialize)]
+struct CompletionsReq {
+    #[serde(default)]
+    model: Option<String>,
+    prompt: PromptParam,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    stop: Option<StopParam>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PromptParam {
+    Single(String),
+    List(Vec<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StopParam {
+    Single(String),
+    List(Vec<String>),
+}
+
+impl StopParam {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            StopParam::Single(s) => {
+                if s.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![s]
+                }
+            }
+            StopParam::List(v) => v.into_iter().filter(|s| !s.is_empty()).collect(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+#[derive(Deserialize)]
+struct ChatTemplateKwargs {
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ChatMessage {
+    role: String,
+    #[serde(default)]
+    content: Value,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
+}
+
+#[derive(Clone, Serialize)]
+struct OpenAiToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    call_type: String,
+    function: OpenAiFunctionCall,
+}
+
+#[derive(Clone, Serialize)]
+struct OpenAiFunctionCall {
+    name: String,
+    arguments: String,
+}
+
+// ============================================================================
+// Exact Ternary-Bonsai-2.5 (Qwen3.5) Chat Template Renderer
+// ============================================================================
+
+struct RenderedChat {
+    prompt_text: String,
+    image_source: Option<String>,
+    enable_thinking: bool,
+}
+
+fn extract_text_and_image(
+    content: &Value,
+    allow_image: bool,
+    image_out: &mut Option<String>,
+) -> Result<String, String> {
+    match content {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for item in parts {
+                let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if ty == "image_url" || item.get("image_url").is_some() || ty == "image" || item.get("image").is_some() {
+                    if !allow_image {
+                        return Err("System message cannot contain images".to_string());
+                    }
+                    if image_out.is_some() {
+                        return Err("Only 1 image per request is currently supported by bonsai-gfx1101".to_string());
+                    }
+                    let url = item
+                        .get("image_url")
+                        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|u| u.as_str())))
+                        .or_else(|| item.get("image").and_then(|v| v.as_str()))
+                        .ok_or_else(|| "Missing image_url.url in content part".to_string())?;
+                    *image_out = Some(url.to_string());
+                    out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+                } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    out.push_str(t);
+                }
+            }
+            Ok(out)
+        }
+        other => Ok(other.to_string()),
+    }
+}
+
+fn render_qwen35_chat(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<RenderedChat, String> {
+    if messages.is_empty() {
+        return Err("messages array cannot be empty".to_string());
+    }
+
+    let reasoning_instructions = if enable_thinking {
+        match reasoning_effort {
+            Some("xhigh") => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+            Some("low") => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
+            Some("medium") | None => "",
+            Some(other) => return Err(format!("Unsupported reasoning_effort: {other} (expected xhigh, medium, or low)")),
+        }
+    } else {
+        ""
+    };
+
+    let mut image_source: Option<String> = None;
+
+    // Collect leading system / developer messages
+    let mut sys_parts: Vec<String> = Vec::new();
+    let mut first_non_sys = 0usize;
+    while first_non_sys < messages.len()
+        && (messages[first_non_sys].role == "system" || messages[first_non_sys].role == "developer")
+    {
+        let txt = extract_text_and_image(&messages[first_non_sys].content, false, &mut image_source)?;
+        let trimmed = txt.trim();
+        if !trimmed.is_empty() {
+            sys_parts.push(trimmed.to_string());
+        }
+        first_non_sys += 1;
+    }
+    let system_text = sys_parts.join("\n\n");
+
+    let mut out = String::new();
+    let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
+
+    if has_tools {
+        let tools_slice = tools.unwrap();
+        out.push_str("<|im_start|>system\n");
+        if !reasoning_instructions.is_empty() {
+            out.push_str(reasoning_instructions);
+            out.push_str("\n\n");
+        }
+        out.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for tool in tools_slice {
+            out.push('\n');
+            out.push_str(&serde_json::to_string(tool).unwrap_or_default());
+        }
+        out.push_str("\n</tools>");
+        out.push_str(
+            "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
+             <tool_call>\n\
+             <function=example_function_name>\n\
+             <parameter=example_parameter_1>\n\
+             value_1\n\
+             </parameter>\n\
+             <parameter=example_parameter_2>\n\
+             This is the value for the second parameter\n\
+             that can span\n\
+             multiple lines\n\
+             </parameter>\n\
+             </function>\n\
+             </tool_call>\n\n\
+             <IMPORTANT>\n\
+             Reminder:\n\
+             - Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n\
+             - Required parameters MUST be specified\n\
+             - You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n\
+             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n\
+             </IMPORTANT>",
+        );
+        if !system_text.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&system_text);
+        }
+        out.push_str("<|im_end|>\n");
+    } else if !system_text.is_empty() || !reasoning_instructions.is_empty() {
+        out.push_str("<|im_start|>system\n");
+        if !reasoning_instructions.is_empty() {
+            out.push_str(reasoning_instructions);
+            if !system_text.is_empty() {
+                out.push_str("\n\n");
+            }
+        }
+        out.push_str(&system_text);
+        out.push_str("<|im_end|>\n");
+    }
+
+    let body_msgs = &messages[first_non_sys..];
+    for (idx, msg) in body_msgs.iter().enumerate() {
+        let raw_content = extract_text_and_image(&msg.content, true, &mut image_source)?;
+        let content = raw_content.trim();
+        match msg.role.as_str() {
+            "user" => {
+                out.push_str("<|im_start|>user\n");
+                out.push_str(content);
+                out.push_str("<|im_end|>\n");
+            }
+            "assistant" => {
+                let reasoning = msg
+                    .reasoning_content
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim();
+                out.push_str("<|im_start|>assistant\n<think>\n");
+                out.push_str(reasoning);
+                out.push_str("\n</think>\n\n");
+                out.push_str(content);
+                if let Some(tcs) = &msg.tool_calls {
+                    for (tc_idx, tc) in tcs.iter().enumerate() {
+                        let func = tc.get("function").unwrap_or(tc);
+                        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if tc_idx == 0 {
+                            if !content.is_empty() {
+                                out.push_str("\n\n<tool_call>\n<function=");
+                            } else {
+                                out.push_str("<tool_call>\n<function=");
+                            }
+                        } else {
+                            out.push_str("\n<tool_call>\n<function=");
+                        }
+                        out.push_str(name);
+                        out.push_str(">\n");
+
+                        if let Some(args_val) = func.get("arguments") {
+                            let parsed_obj: Option<Map<String, Value>> = match args_val {
+                                Value::Object(m) => Some(m.clone()),
+                                Value::String(s) if !s.trim().is_empty() => {
+                                    serde_json::from_str::<Value>(s)
+                                        .ok()
+                                        .and_then(|v| v.as_object().cloned())
+                                }
+                                _ => None,
+                            };
+                            if let Some(map) = parsed_obj {
+                                for (k, v) in map {
+                                    out.push_str("<parameter=");
+                                    out.push_str(&k);
+                                    out.push_str(">\n");
+                                    match v {
+                                        Value::String(sv) => out.push_str(&sv),
+                                        other => {
+                                            out.push_str(&serde_json::to_string(&other).unwrap_or_default());
+                                        }
+                                    }
+                                    out.push_str("\n</parameter>\n");
+                                }
+                            }
+                        }
+                        out.push_str("</function>\n</tool_call>");
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                let prev_is_tool = idx > 0 && body_msgs[idx - 1].role == "tool";
+                let next_is_tool = idx + 1 < body_msgs.len() && body_msgs[idx + 1].role == "tool";
+                if !prev_is_tool {
+                    out.push_str("<|im_start|>user");
+                }
+                out.push_str("\n<tool_response>\n");
+                out.push_str(content);
+                out.push_str("\n</tool_response>");
+                if !next_is_tool {
+                    out.push_str("<|im_end|>\n");
+                }
+            }
+            "system" | "developer" => {
+                // Mid-conversation system message fallback
+                out.push_str("<|im_start|>system\n");
+                out.push_str(content);
+                out.push_str("<|im_end|>\n");
+            }
+            other => {
+                return Err(format!("Unsupported message role: {other}"));
+            }
+        }
+    }
+
+    // Generation prompt
+    out.push_str("<|im_start|>assistant\n");
+    if enable_thinking {
+        out.push_str("<think>\n");
+    } else {
+        out.push_str("<think>\n\n</think>\n\n");
+    }
+
+    Ok(RenderedChat {
+        prompt_text: out,
+        image_source,
+        enable_thinking,
+    })
+}
+
+// ============================================================================
+// Tool Call & Reasoning Output Parser
+// ============================================================================
+
+fn build_tool_param_types(tools: Option<&[Value]>) -> HashMap<String, HashMap<String, String>> {
+    let mut map = HashMap::new();
+    let Some(tools) = tools else {
+        return map;
+    };
+    for t in tools {
+        let func = t.get("function").unwrap_or(t);
+        let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut ptypes = HashMap::new();
+        if let Some(props) = func
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(|p| p.as_object())
+        {
+            for (pk, pv) in props {
+                if let Some(ty) = pv.get("type").and_then(|v| v.as_str()) {
+                    ptypes.insert(pk.clone(), ty.to_string());
+                }
+            }
+        }
+        map.insert(name.to_string(), ptypes);
+    }
+    map
+}
+
+fn coerce_param_value(raw: &str, schema_type: Option<&str>) -> Value {
+    let trimmed = raw.trim();
+    match schema_type {
+        Some("integer") => trimmed
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(raw.to_string())),
+        Some("number") => trimmed
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(raw.to_string())),
+        Some("boolean") => match trimmed.to_ascii_lowercase().as_str() {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(raw.to_string()),
+        },
+        Some("array") | Some("object") => {
+            serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(raw.to_string()))
+        }
+        Some("string") => Value::String(raw.to_string()),
+        _ => {
+            // Heuristic: if it's valid JSON object/array/bool/null/number, keep typed; else string
+            if matches!(trimmed, "true" | "false" | "null")
+                || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                serde_json::from_str::<Value>(trimmed)
+                    .unwrap_or_else(|_| Value::String(raw.to_string()))
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+    }
+}
+
+fn parse_single_tool_call(
+    inner: &str,
+    call_idx: usize,
+    req_id: &str,
+    param_types: &HashMap<String, HashMap<String, String>>,
+) -> Option<OpenAiToolCall> {
+    let trimmed = inner.trim();
+
+    // Format 1: Qwen3.5 XML `<function=NAME> <parameter=K>V</parameter> </function>`
+    if let Some(fn_start) = trimmed.find("<function=") {
+        let after_eq = &trimmed[fn_start + "<function=".len()..];
+        let gt = after_eq.find('>')?;
+        let name = after_eq[..gt].trim().to_string();
+        let body_start = &after_eq[gt + 1..];
+        let body = body_start
+            .rfind("</function>")
+            .map(|end| &body_start[..end])
+            .unwrap_or(body_start);
+
+        let schema_for_fn = param_types.get(&name);
+        let mut args_map = Map::new();
+        let mut rest = body;
+        while let Some(ps) = rest.find("<parameter=") {
+            let after_peq = &rest[ps + "<parameter=".len()..];
+            let Some(pgt) = after_peq.find('>') else {
+                break;
+            };
+            let pname = after_peq[..pgt].trim().to_string();
+            let val_region = &after_peq[pgt + 1..];
+            let (raw_val, next_rest) = if let Some(pend) = val_region.find("</parameter>") {
+                (&val_region[..pend], &val_region[pend + "</parameter>".len()..])
+            } else {
+                (val_region, "")
+            };
+            // Strip single template-inserted leading/trailing newline
+            let cleaned = raw_val
+                .strip_prefix("\r\n")
+                .or_else(|| raw_val.strip_prefix('\n'))
+                .unwrap_or(raw_val);
+            let cleaned = cleaned
+                .strip_suffix("\r\n")
+                .or_else(|| cleaned.strip_suffix('\n'))
+                .unwrap_or(cleaned);
+            let expected_ty = schema_for_fn.and_then(|m| m.get(&pname)).map(|s| s.as_str());
+            args_map.insert(pname, coerce_param_value(cleaned, expected_ty));
+            rest = next_rest;
+        }
+
+        let arguments = serde_json::to_string(&Value::Object(args_map))
+            .unwrap_or_else(|_| "{}".to_string());
+        return Some(OpenAiToolCall {
+            id: format!("call_{}_{}", req_id.replace('-', "_"), call_idx),
+            call_type: "function".to_string(),
+            function: OpenAiFunctionCall { name, arguments },
+        });
+    }
+
+    // Format 2: Fallback JSON `{"name": "...", "arguments": {...}}`
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+            let args_val = v.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let arguments = match args_val {
+                Value::String(s) => s,
+                other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string()),
+            };
+            return Some(OpenAiToolCall {
+                id: format!("call_{}_{}", req_id.replace('-', "_"), call_idx),
+                call_type: "function".to_string(),
+                function: OpenAiFunctionCall {
+                    name: name.to_string(),
+                    arguments,
+                },
+            });
+        }
+    }
+
+    None
+}
+
+struct ParsedAssistantOutput {
+    reasoning_content: Option<String>,
+    content: String,
+    tool_calls: Vec<OpenAiToolCall>,
+}
+
+fn parse_assistant_output(
+    raw: &str,
+    prompt_opened_think: bool,
+    parse_tools: bool,
+    req_id: &str,
+    param_types: &HashMap<String, HashMap<String, String>>,
+) -> ParsedAssistantOutput {
+    let (reasoning_content, visible) = if prompt_opened_think {
+        if let Some(end_idx) = raw.find("</think>") {
+            let r = raw[..end_idx].trim().to_string();
+            let v = raw[end_idx + "</think>".len()..].trim_start_matches(['\r', '\n']);
+            (if r.is_empty() { None } else { Some(r) }, v)
+        } else {
+            // Model stopped before closing </think>
+            (Some(raw.trim().to_string()), "")
+        }
+    } else if let Some(rest) = raw.strip_prefix("<think>") {
+        if let Some(end_idx) = rest.find("</think>") {
+            let r = rest[..end_idx].trim().to_string();
+            let v = rest[end_idx + "</think>".len()..].trim_start_matches(['\r', '\n']);
+            (if r.is_empty() { None } else { Some(r) }, v)
+        } else {
+            (None, raw)
+        }
+    } else {
+        (None, raw)
+    };
+
+    if !parse_tools || !visible.contains("<tool_call>") {
+        return ParsedAssistantOutput {
+            reasoning_content,
+            content: visible.to_string(),
+            tool_calls: Vec::new(),
+        };
+    }
+
+    let mut content_parts = String::new();
+    let mut tool_calls = Vec::new();
+    let mut rest = visible;
+    while let Some(ts) = rest.find("<tool_call>") {
+        content_parts.push_str(&rest[..ts]);
+        let after_open = &rest[ts + "<tool_call>".len()..];
+        let (inner, next_rest) = if let Some(te) = after_open.find("</tool_call>") {
+            (&after_open[..te], &after_open[te + "</tool_call>".len()..])
+        } else {
+            (after_open, "")
+        };
+        if let Some(tc) = parse_single_tool_call(inner, tool_calls.len(), req_id, param_types) {
+            tool_calls.push(tc);
+        } else {
+            // Preserve malformed block as content
+            content_parts.push_str("<tool_call>");
+            content_parts.push_str(inner);
+            if !next_rest.is_empty() {
+                content_parts.push_str("</tool_call>");
+            }
+        }
+        rest = next_rest;
+    }
+    content_parts.push_str(rest);
+
+    ParsedAssistantOutput {
+        reasoning_content,
+        content: content_parts.trim().to_string(),
+        tool_calls,
+    }
+}
+
+// ============================================================================
+// UTF-8 Safe Byte Decoder + Stop Sequence Filter
+// ============================================================================
+
+struct Utf8StreamBuffer {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamBuffer {
+    fn new() -> Self {
+        Self {
+            pending: Vec::with_capacity(16),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        out.push_str(std::str::from_utf8(&self.pending[..valid_up_to]).unwrap());
+                        self.pending.drain(..valid_up_to);
+                    }
+                    if let Some(invalid_len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..invalid_len);
+                    } else {
+                        // Incomplete multi-byte UTF-8 sequence at end; wait for next token
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn flush_lossy(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
+    }
+}
+
+/// Checks if `buf` contains any stop sequence, or holds back the longest suffix that could
+/// start a stop sequence so it never leaks to the caller.
+struct StopFilter {
+    stops: Vec<String>,
+    max_len: usize,
+    buf: String,
+    stopped: bool,
+}
+
+impl StopFilter {
+    fn new(stops: Vec<String>) -> Self {
+        let max_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+        Self {
+            stops,
+            max_len,
+            buf: String::new(),
+            stopped: false,
+        }
+    }
+
+    /// Push newly decoded text; returns safe text to emit and whether a stop sequence matched.
+    fn push(&mut self, text: &str) -> (String, bool) {
+        if self.stops.is_empty() {
+            return (text.to_string(), false);
+        }
+        self.buf.push_str(text);
+
+        // Find earliest stop sequence match
+        let mut earliest: Option<usize> = None;
+        for s in &self.stops {
+            if let Some(pos) = self.buf.find(s.as_str()) {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(pos),
+                    None => pos,
+                });
+            }
+        }
+        if let Some(pos) = earliest {
+            let emit = self.buf[..pos].to_string();
+            self.buf.clear();
+            self.stopped = true;
+            return (emit, true);
+        }
+
+        // Hold back at most (max_len - 1) bytes (aligned to a UTF-8 char boundary)
+        let keep = self.max_len.saturating_sub(1);
+        if self.buf.len() <= keep {
+            return (String::new(), false);
+        }
+        let mut split = self.buf.len() - keep;
+        while split > 0 && !self.buf.is_char_boundary(split) {
+            split -= 1;
+        }
+        let emit = self.buf[..split].to_string();
+        self.buf.drain(..split);
+        (emit, false)
+    }
+
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.buf)
+    }
+}
+
+// ============================================================================
+// Core Inference Engine (Shared by /v1/chat/completions & /v1/completions)
+// ============================================================================
+
+struct GenParams {
+    max_tokens: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    seed: u64,
+    stops: Vec<String>,
+}
+
+struct GenStats {
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    completion_tokens: usize,
+    finish_reason: &'static str,
+    prefill_ms: f64,
+    decode_ms: f64,
+}
+
+fn load_image_from_url(
+    vision: Option<&VisionEncoder>,
+    hip: &HipContext,
+    url: &str,
+    max_pixels: usize,
+) -> Result<EncodedImage, String> {
+    let enc = vision.ok_or_else(|| {
+        "Image provided, but server was started without --mmproj vision encoder".to_string()
+    })?;
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (_, b64_part) = rest
+            .split_once(";base64,")
+            .ok_or_else(|| "Only base64 data:image/...;base64,... URLs are supported".to_string())?;
+        let cleaned: String = b64_part.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&cleaned)
+            .map_err(|e| format!("Invalid base64 image data: {e}"))?;
+        enc.encode_image_bytes(hip, &bytes, max_pixels)
+    } else if let Some(file_path) = url.strip_prefix("file://") {
+        let p = file_path.trim_start_matches('/');
+        enc.encode_image(hip, p, max_pixels)
+    } else if !url.starts_with("http://") && !url.starts_with("https://") {
+        enc.encode_image(hip, url, max_pixels)
+    } else {
+        Err("Remote http(s):// image URLs are not fetched directly; pass a data:image/...;base64,... URL".to_string())
+    }
+}
+
+fn run_generation<F>(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    tok: &Tokenizer,
+    state: &mut BonsaiState,
+    cache: &mut PrefixCache,
+    prompt_tokens: &[u32],
+    encoded_img: Option<&EncodedImage>,
+    params: &GenParams,
+    cfg: &ServerConfig,
+    mut on_text: F,
+) -> Result<GenStats, (u16, String)>
+where
+    F: FnMut(&str) -> bool, // returns false if client disconnected
+{
+    // Expand vision tokens if an image is attached
+    let mut prefill_positions: Vec<[i32; 3]> = Vec::new();
+    let mut prefill_tokens: Vec<Option<u32>> = Vec::new();
+    let mut prefill_vis_idx: Vec<usize> = Vec::new();
+    let mut cur_mrope_pos: i32 = 0;
+    let mut img_injected = false;
+
+    for &tid in prompt_tokens {
+        if tid == tok.image_pad_id && encoded_img.is_some() && !img_injected {
+            let img = encoded_img.unwrap();
+            let mut vidx = 0usize;
+            for ty in 0..img.grid_h {
+                for tx in 0..img.grid_w {
+                    prefill_tokens.push(None);
+                    prefill_vis_idx.push(vidx);
+                    prefill_positions.push([
+                        cur_mrope_pos,
+                        cur_mrope_pos + ty as i32,
+                        cur_mrope_pos + tx as i32,
+                    ]);
+                    vidx += 1;
+                }
+            }
+            cur_mrope_pos += img.grid_h.max(img.grid_w) as i32;
+            img_injected = true;
+        } else {
+            prefill_tokens.push(Some(tid));
+            prefill_vis_idx.push(0);
+            prefill_positions.push([cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]);
+            cur_mrope_pos += 1;
+        }
+    }
+
+    let n_prefill = prefill_tokens.len();
+    if n_prefill == 0 {
+        return Err((400, "Prompt tokenized to 0 tokens".to_string()));
+    }
+    if n_prefill + MAX_MTP_DRAFT + 2 >= state.max_ctx {
+        return Err((
+            400,
+            format!(
+                "Prompt length ({n_prefill} tokens) exceeds server context capacity ({}). Restart with a larger -c value.",
+                state.max_ctx
+            ),
+        ));
+    }
+
+    let active_mtp = if model.mtp.is_some()
+        && cfg.mtp_draft > 0
+        && params.temperature <= 1e-6
+        && !state.gdn_snap_conv.is_empty()
+    {
+        cfg.mtp_draft
+    } else {
+        0
+    };
+
+    // Check if we can reuse the in-place KV + GDN + MTP prefix cache (text-only continuation)
+    let can_reuse = encoded_img.is_none()
+        && !cache.tokens.is_empty()
+        && prompt_tokens.len() > cache.tokens.len()
+        && cache.tokens.len() == state.kv_pos
+        && prompt_tokens[..cache.tokens.len()] == cache.tokens[..]
+        && (active_mtp == 0 || (cache.mtp_active && state.mtp_kv_pos + cache.mtp_h_saved == state.kv_pos));
+
+    let tp = Instant::now();
+    let prefill_start: usize;
+    let cached_count: usize;
+
+    if can_reuse {
+        prefill_start = cache.tokens.len();
+        cached_count = prefill_start;
+        if active_mtp > 0 && cache.mtp_h_saved > 0 {
+            // Catch up the s = cache.mtp_h_saved pending trunk hidden states with their true next tokens
+            // before prefilling the new suffix!
+            let s = cache.mtp_h_saved;
+            let mtp_base = state.mtp_kv_pos;
+            let catchup_toks: Vec<u32> = (0..s)
+                .map(|j| prompt_tokens[mtp_base + 1 + j])
+                .collect();
+            let catchup_pos: Vec<[i32; 3]> = (0..s)
+                .map(|j| {
+                    let p = (mtp_base + 1 + j) as i32;
+                    [p, p, p]
+                })
+                .collect();
+            let h_saved_ptr = state.mtp_h_saved.ptr();
+            forward_mtp_step(
+                hip,
+                model,
+                state,
+                Some(&catchup_toks),
+                h_saved_ptr,
+                &catchup_pos,
+                false,
+            )
+            .map_err(|e| (500, e))?;
+        }
+    } else {
+        prefill_start = 0;
+        cached_count = 0;
+        cache.clear();
+        state.reset(hip).map_err(|e| (500, e))?;
+    }
+
+    let max_batch = state.max_batch;
+    let fill_prefill_embd = |dst_ptr: *mut std::ffi::c_void,
+                             tokens_dev: &crate::hip::DeviceBuf,
+                             range_start: usize,
+                             range_end: usize|
+     -> Result<(), String> {
+        let count = range_end - range_start;
+        let has_vis = prefill_tokens[range_start..range_end].iter().any(|t| t.is_none());
+        if !has_vis {
+            let toks_i32: Vec<i32> = prefill_tokens[range_start..range_end]
+                .iter()
+                .map(|t| t.unwrap() as i32)
+                .collect();
+            hip.upload_async(tokens_dev, &toks_i32)?;
+            launch_embed_tokens(hip, model, tokens_dev.ptr(), dst_ptr, count)?;
+        } else {
+            let img = encoded_img.unwrap();
+            let mut idx = 0usize;
+            while idx < count {
+                if prefill_tokens[range_start + idx].is_some() {
+                    let run_start = idx;
+                    let mut run_toks = Vec::new();
+                    while idx < count {
+                        if let Some(t) = prefill_tokens[range_start + idx] {
+                            run_toks.push(t as i32);
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    hip.upload_async(tokens_dev, &run_toks)?;
+                    launch_embed_tokens(
+                        hip,
+                        model,
+                        tokens_dev.ptr(),
+                        unsafe { (dst_ptr as *mut u8).add(run_start * N_EMBD * 4) as *mut _ },
+                        run_toks.len(),
+                    )?;
+                } else {
+                    let run_start = idx;
+                    let vis_start = prefill_vis_idx[range_start + idx];
+                    while idx < count && prefill_tokens[range_start + idx].is_none() {
+                        idx += 1;
+                    }
+                    let n_vis = idx - run_start;
+                    hip.copy_d2d(
+                        unsafe { (dst_ptr as *mut u8).add(run_start * N_EMBD * 4) as *mut _ },
+                        img.embd_gpu.ptr_at(vis_start * N_EMBD * 4),
+                        n_vis * N_EMBD * 4,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // Prefill suffix [prefill_start .. n_prefill)
+    let mut start = prefill_start;
+    let mut last_chunk_len = 0usize;
+    while start < n_prefill {
+        let end = (start + max_batch).min(n_prefill);
+        let chunk_m = end - start;
+        let is_last_chunk = end == n_prefill;
+        last_chunk_len = chunk_m;
+
+        let pos_flat: Vec<i32> = prefill_positions[start..end]
+            .iter()
+            .flat_map(|p| p.iter().copied())
+            .collect();
+        hip.upload_async(&state.pos_3d_dev, &pos_flat)
+            .map_err(|e| (500, e))?;
+        fill_prefill_embd(state.x.ptr(), &state.tokens_dev, start, end).map_err(|e| (500, e))?;
+
+        let logits_cnt = if is_last_chunk { 1 } else { 0 };
+        forward_trunk_from_x(hip, model, state, chunk_m, logits_cnt, false)
+            .map_err(|e| (500, e))?;
+
+        if active_mtp > 0 {
+            let catchup_end = if is_last_chunk { end - 1 } else { end };
+            if catchup_end > start {
+                fill_prefill_embd(state.mtp_e.ptr(), &state.tokens_dev, start + 1, catchup_end + 1)
+                    .map_err(|e| (500, e))?;
+                let h_ptr = state.h_nextn.ptr();
+                forward_mtp_step(
+                    hip,
+                    model,
+                    state,
+                    None,
+                    h_ptr,
+                    &prefill_positions[start + 1..catchup_end + 1],
+                    false,
+                )
+                .map_err(|e| (500, e))?;
+            }
+        }
+
+        start = end;
+    }
+
+    // Update prefix cache with prefilled text tokens
+    if encoded_img.is_none() {
+        cache.tokens.clear();
+        cache.tokens.extend_from_slice(prompt_tokens);
+        cache.mtp_active = active_mtp > 0;
+        cache.mtp_h_saved = if active_mtp > 0 { 1 } else { 0 };
+    } else {
+        cache.clear();
+    }
+
+    let mut sampler = Sampler::new(SamplerConfig {
+        temperature: params.temperature,
+        top_k: params.top_k,
+        top_p: params.top_p,
+        min_p: params.min_p,
+        seed: params.seed,
+    });
+
+    let mut next_tok = if params.temperature <= 1e-6 {
+        argmax_logits_gpu(hip, state, 1).map_err(|e| (500, e))?[0]
+    } else {
+        hip.download(&mut state.host_logits, &state.logits)
+            .map_err(|e| (500, e))?;
+        sampler.sample(&state.host_logits)
+    };
+    let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
+
+    if active_mtp > 0 {
+        hip.copy_d2d(
+            state.mtp_h_saved.ptr(),
+            state.h_nextn.ptr_at((last_chunk_len - 1) * N_EMBD * 4),
+            N_EMBD * 4,
+        )
+        .map_err(|e| (500, e))?;
+    }
+
+    let mut utf8_buf = Utf8StreamBuffer::new();
+    let mut stop_filter = StopFilter::new(params.stops.clone());
+    let mut generated_tokens = 0usize;
+    let mut finish_reason: &'static str = "stop";
+    let mut disconnected = false;
+
+    let mut emit_tid = |tid: u32, gen_cnt: &mut usize| -> bool {
+        if tok.is_stop_token(tid) {
+            return false;
+        }
+        *gen_cnt += 1;
+        let raw_bytes = tok.decode_token_bytes(tid);
+        let text = utf8_buf.push(&raw_bytes);
+        if !text.is_empty() {
+            let (safe, matched_stop) = stop_filter.push(&text);
+            if !safe.is_empty() && !on_text(&safe) {
+                disconnected = true;
+                return false;
+            }
+            if matched_stop {
+                return false;
+            }
+        }
+        true
+    };
+
+    let td = Instant::now();
+    if params.max_tokens == 0 {
+        finish_reason = "length";
+    } else if !emit_tid(next_tok, &mut generated_tokens) {
+        finish_reason = "stop";
+    } else {
+        let mut pending_mtp_toks: Vec<u32> = vec![next_tok];
+        let mut pending_mtp_pos: Vec<[i32; 3]> = vec![[cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]];
+
+        loop {
+            if generated_tokens >= params.max_tokens {
+                finish_reason = "length";
+                break;
+            }
+            if state.kv_pos + active_mtp + 1 >= state.max_ctx {
+                finish_reason = "length";
+                break;
+            }
+
+            if active_mtp == 0 {
+                let greedy = params.temperature <= 1e-6;
+                let pos = [cur_mrope_pos, cur_mrope_pos, cur_mrope_pos];
+                let maybe_id = decode_step_m1(
+                    hip,
+                    model,
+                    state,
+                    next_tok,
+                    pos,
+                    greedy,
+                    cfg.use_graph,
+                )
+                .map_err(|e| (500, e))?;
+                if encoded_img.is_none() {
+                    cache.tokens.push(next_tok);
+                }
+                cur_mrope_pos += 1;
+
+                next_tok = if let Some(id) = maybe_id {
+                    id
+                } else {
+                    hip.download(&mut state.host_logits, &state.logits)
+                        .map_err(|e| (500, e))?;
+                    sampler.sample(&state.host_logits)
+                };
+
+                if !emit_tid(next_tok, &mut generated_tokens) {
+                    finish_reason = "stop";
+                    break;
+                }
+            } else {
+                let mtp_kv_base = state.mtp_kv_pos;
+                let n_lead = pending_mtp_toks.len();
+                let mut drafts: Vec<u32> = Vec::with_capacity(active_mtp);
+
+                let h_saved_ptr = state.mtp_h_saved.ptr();
+                let d0 = forward_mtp_step(
+                    hip,
+                    model,
+                    state,
+                    Some(&pending_mtp_toks),
+                    h_saved_ptr,
+                    &pending_mtp_pos,
+                    true,
+                )
+                .map_err(|e| (500, e))?
+                .unwrap();
+                drafts.push(d0);
+
+                let mut last_draft = d0;
+                let mut chain_pos = pending_mtp_pos.last().unwrap()[0] + 1;
+                for _s in 1..active_mtp {
+                    if tok.is_stop_token(last_draft) {
+                        break;
+                    }
+                    let h_out_ptr = state.mtp_h_out.ptr();
+                    let d_next = forward_mtp_step(
+                        hip,
+                        model,
+                        state,
+                        Some(&[last_draft]),
+                        h_out_ptr,
+                        &[[chain_pos, chain_pos, chain_pos]],
+                        true,
+                    )
+                    .map_err(|e| (500, e))?
+                    .unwrap();
+                    drafts.push(d_next);
+                    last_draft = d_next;
+                    chain_pos += 1;
+                }
+
+                let k_draft = drafts.len();
+                let mut verify_toks = Vec::with_capacity(1 + k_draft);
+                let mut verify_pos = Vec::with_capacity(1 + k_draft);
+                verify_toks.push(next_tok);
+                verify_pos.push([cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]);
+                for (j, &dt) in drafts.iter().enumerate() {
+                    verify_toks.push(dt);
+                    let p = cur_mrope_pos + 1 + j as i32;
+                    verify_pos.push([p, p, p]);
+                }
+
+                let kv_before = state.kv_pos;
+                let target_ids = verify_batch_mtp(
+                    hip,
+                    model,
+                    state,
+                    &verify_toks,
+                    &verify_pos,
+                    cfg.use_graph,
+                )
+                .map_err(|e| (500, e))?;
+
+                let mut n_acc = 0usize;
+                for j in 0..k_draft {
+                    if target_ids[j] == drafts[j] {
+                        n_acc += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                if n_acc < k_draft {
+                    state.kv_pos = kv_before + 1 + n_acc;
+                    state
+                        .rollback_gdn_to_slot(hip, n_acc)
+                        .map_err(|e| (500, e))?;
+                }
+                state.mtp_kv_pos = mtp_kv_base + n_lead;
+
+                // Record committed trunk tokens & saved MTP hidden states
+                if encoded_img.is_none() {
+                    cache.tokens.push(next_tok);
+                    for j in 0..n_acc {
+                        cache.tokens.push(drafts[j]);
+                    }
+                    cache.mtp_h_saved = n_acc + 1;
+                }
+
+                let bonus_tok = target_ids[n_acc];
+                pending_mtp_toks.clear();
+                pending_mtp_pos.clear();
+                for j in 0..n_acc {
+                    pending_mtp_toks.push(drafts[j]);
+                    let p = cur_mrope_pos + 1 + j as i32;
+                    pending_mtp_pos.push([p, p, p]);
+                }
+                pending_mtp_toks.push(bonus_tok);
+                let p_last = cur_mrope_pos + 1 + n_acc as i32;
+                pending_mtp_pos.push([p_last, p_last, p_last]);
+
+                hip.copy_d2d(
+                    state.mtp_h_saved.ptr(),
+                    state.h_nextn.ptr(),
+                    (n_acc + 1) * N_EMBD * 4,
+                )
+                .map_err(|e| (500, e))?;
+
+                let mut stopped = false;
+                for j in 0..n_acc {
+                    if generated_tokens >= params.max_tokens {
+                        finish_reason = "length";
+                        stopped = true;
+                        break;
+                    }
+                    if !emit_tid(drafts[j], &mut generated_tokens) {
+                        finish_reason = "stop";
+                        stopped = true;
+                        break;
+                    }
+                }
+                if !stopped {
+                    if generated_tokens >= params.max_tokens {
+                        finish_reason = "length";
+                        stopped = true;
+                    } else if !emit_tid(bonus_tok, &mut generated_tokens) {
+                        finish_reason = "stop";
+                        stopped = true;
+                    }
+                }
+
+                cur_mrope_pos += (1 + n_acc) as i32;
+                next_tok = bonus_tok;
+
+                if stopped {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Flush any remaining buffered UTF-8 / non-matching stop lookbehind bytes
+    if !disconnected && !stop_filter.stopped {
+        let rem_utf8 = utf8_buf.flush_lossy();
+        if !rem_utf8.is_empty() {
+            let (safe, matched) = stop_filter.push(&rem_utf8);
+            if !safe.is_empty() {
+                let _ = on_text(&safe);
+            }
+            if matched {
+                finish_reason = "stop";
+            }
+        }
+        if !stop_filter.stopped {
+            let rem_stop = stop_filter.flush();
+            if !rem_stop.is_empty() {
+                let _ = on_text(&rem_stop);
+            }
+        }
+    }
+
+    let decode_ms = td.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(GenStats {
+        prompt_tokens: n_prefill,
+        cached_tokens: cached_count,
+        completion_tokens: generated_tokens,
+        finish_reason,
+        prefill_ms,
+        decode_ms,
+    })
+}
+
+// ============================================================================
+// Endpoint Handlers
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn handle_chat_completions(
+    stream: &mut TcpStream,
+    body: &[u8],
+    id: &str,
+    hip: &HipContext,
+    model: &BonsaiModel,
+    tok: &Tokenizer,
+    vision: Option<&VisionEncoder>,
+    state: &mut BonsaiState,
+    cache: &mut PrefixCache,
+    cfg: &ServerConfig,
+) -> Result<(), (u16, String)> {
+    let req: ChatCompletionsReq = serde_json::from_slice(body)
+        .map_err(|e| (400, format!("Invalid JSON body: {e}")))?;
+    let model_name = req.model.unwrap_or_else(|| MODEL_ID.to_string());
+    let enable_thinking = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.enable_thinking)
+        .or(req.enable_thinking)
+        .unwrap_or(cfg.default_thinking);
+
+    let rendered = render_qwen35_chat(
+        &req.messages,
+        req.tools.as_deref(),
+        enable_thinking,
+        req.reasoning_effort.as_deref(),
+    )
+    .map_err(|e| (400, e))?;
+
+    let encoded_img = if let Some(ref url) = rendered.image_source {
+        Some(
+            load_image_from_url(vision, hip, url, cfg.max_pixels)
+                .map_err(|e| (400, e))?,
+        )
+    } else {
+        None
+    };
+
+    let prompt_tokens = tok.encode(&rendered.prompt_text, true);
+    let extra_vis = encoded_img
+        .as_ref()
+        .map(|img| img.n_vis_tokens.saturating_sub(1))
+        .unwrap_or(0);
+    let est_prefill = prompt_tokens.len() + extra_vis;
+    if est_prefill == 0 {
+        return Err((400, "Prompt tokenized to 0 tokens".to_string()));
+    }
+    if est_prefill + MAX_MTP_DRAFT + 2 >= state.max_ctx {
+        return Err((
+            400,
+            format!(
+                "Prompt length ({est_prefill} tokens) exceeds server context capacity ({}). Restart with a larger -c value.",
+                state.max_ctx
+            ),
+        ));
+    }
+    let max_tokens = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or(cfg.default_max_tokens);
+    let params = GenParams {
+        max_tokens,
+        temperature: req.temperature.unwrap_or(cfg.default_temp),
+        top_k: req.top_k.unwrap_or(cfg.default_top_k),
+        top_p: req.top_p.unwrap_or(cfg.default_top_p),
+        min_p: req.min_p.unwrap_or(cfg.default_min_p),
+        seed: req.seed.unwrap_or(cfg.default_seed),
+        stops: req.stop.map(|s| s.into_vec()).unwrap_or_default(),
+    };
+
+    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    let param_types = build_tool_param_types(req.tools.as_deref());
+    let created = unix_timestamp();
+
+    if !req.stream {
+        let mut full_raw = String::new();
+        let stats = run_generation(
+            hip,
+            model,
+            tok,
+            state,
+            cache,
+            &prompt_tokens,
+            encoded_img.as_ref(),
+            &params,
+            cfg,
+            |piece| {
+                full_raw.push_str(piece);
+                true
+            },
+        )?;
+
+        let parsed = parse_assistant_output(
+            &full_raw,
+            rendered.enable_thinking,
+            has_tools,
+            id,
+            &param_types,
+        );
+        let finish_reason = if !parsed.tool_calls.is_empty() {
+            "tool_calls"
+        } else {
+            stats.finish_reason
+        };
+
+        let mut msg = Map::new();
+        msg.insert("role".to_string(), Value::String("assistant".to_string()));
+        if parsed.content.is_empty() && !parsed.tool_calls.is_empty() {
+            msg.insert("content".to_string(), Value::Null);
+        } else {
+            msg.insert("content".to_string(), Value::String(parsed.content));
+        }
+        if let Some(rc) = parsed.reasoning_content {
+            msg.insert("reasoning_content".to_string(), Value::String(rc));
+        }
+        if !parsed.tool_calls.is_empty() {
+            msg.insert(
+                "tool_calls".to_string(),
+                serde_json::to_value(&parsed.tool_calls).unwrap_or(Value::Array(Vec::new())),
+            );
+        }
+
+        let resp = json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "message": Value::Object(msg),
+                "finish_reason": finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": stats.prompt_tokens,
+                "completion_tokens": stats.completion_tokens,
+                "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                "prompt_tokens_details": {
+                    "cached_tokens": stats.cached_tokens
+                }
+            }
+        });
+        log_request("chat", &stats, false);
+        let _ = write_json_response(stream, 200, &resp);
+        return Ok(());
+    }
+
+    // Streaming SSE response
+    write_sse_headers(stream).map_err(|e| (500, format!("write SSE headers: {e}")))?;
+
+    // Send initial role chunk
+    let role_chunk = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_name,
+        "choices": [{
+            "index": 0,
+            "delta": { "role": "assistant" },
+            "finish_reason": Value::Null
+        }]
+    });
+    if write_sse_data(stream, &role_chunk).is_err() {
+        return Ok(());
+    }
+
+    enum StreamPhase {
+        Thinking,
+        Content,
+        ToolCall,
+    }
+    let mut phase = if rendered.enable_thinking {
+        StreamPhase::Thinking
+    } else {
+        StreamPhase::Content
+    };
+    let mut pending = String::new();
+    let mut tool_call_idx = 0usize;
+    let mut emitted_tool_calls = false;
+    let mut write_ok = true;
+
+    let emit_delta = |stream: &mut TcpStream, delta: Value| -> bool {
+        let chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": Value::Null
+            }]
+        });
+        write_sse_data(stream, &chunk).is_ok()
+    };
+
+    let stats = run_generation(
+        hip,
+        model,
+        tok,
+        state,
+        cache,
+        &prompt_tokens,
+        encoded_img.as_ref(),
+        &params,
+        cfg,
+        |piece| {
+            pending.push_str(piece);
+            loop {
+                match phase {
+                    StreamPhase::Thinking => {
+                        const END_TAG: &str = "</think>";
+                        if let Some(pos) = pending.find(END_TAG) {
+                            let before = &pending[..pos];
+                            if !before.is_empty()
+                                && !emit_delta(stream, json!({ "reasoning_content": before }))
+                            {
+                                write_ok = false;
+                                return false;
+                            }
+                            let rest = pending[pos + END_TAG.len()..]
+                                .trim_start_matches(['\r', '\n'])
+                                .to_string();
+                            pending = rest;
+                            phase = StreamPhase::Content;
+                            continue;
+                        }
+                        // Hold back up to END_TAG.len() - 1 bytes
+                        let keep = END_TAG.len() - 1;
+                        if pending.len() > keep {
+                            let mut split = pending.len() - keep;
+                            while split > 0 && !pending.is_char_boundary(split) {
+                                split -= 1;
+                            }
+                            if split > 0 {
+                                let out = pending[..split].to_string();
+                                pending.drain(..split);
+                                if !emit_delta(stream, json!({ "reasoning_content": out })) {
+                                    write_ok = false;
+                                    return false;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    StreamPhase::Content => {
+                        if !has_tools {
+                            if !pending.is_empty() {
+                                let out = std::mem::take(&mut pending);
+                                if !emit_delta(stream, json!({ "content": out })) {
+                                    write_ok = false;
+                                    return false;
+                                }
+                            }
+                            break;
+                        }
+                        const TC_OPEN: &str = "<tool_call>";
+                        if let Some(pos) = pending.find(TC_OPEN) {
+                            let before = &pending[..pos];
+                            if !before.is_empty()
+                                && !emit_delta(stream, json!({ "content": before }))
+                            {
+                                write_ok = false;
+                                return false;
+                            }
+                            pending = pending[pos + TC_OPEN.len()..].to_string();
+                            phase = StreamPhase::ToolCall;
+                            continue;
+                        }
+                        let keep = TC_OPEN.len() - 1;
+                        if pending.len() > keep {
+                            let mut split = pending.len() - keep;
+                            while split > 0 && !pending.is_char_boundary(split) {
+                                split -= 1;
+                            }
+                            if split > 0 {
+                                let out = pending[..split].to_string();
+                                pending.drain(..split);
+                                if !emit_delta(stream, json!({ "content": out })) {
+                                    write_ok = false;
+                                    return false;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    StreamPhase::ToolCall => {
+                        const TC_CLOSE: &str = "</tool_call>";
+                        if let Some(pos) = pending.find(TC_CLOSE) {
+                            let inner = pending[..pos].to_string();
+                            pending = pending[pos + TC_CLOSE.len()..].to_string();
+                            if let Some(tc) =
+                                parse_single_tool_call(&inner, tool_call_idx, id, &param_types)
+                            {
+                                let idx = tool_call_idx;
+                                tool_call_idx += 1;
+                                emitted_tool_calls = true;
+                                let delta = json!({
+                                    "tool_calls": [{
+                                        "index": idx,
+                                        "id": tc.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": tc.function.name,
+                                            "arguments": tc.function.arguments
+                                        }
+                                    }]
+                                });
+                                if !emit_delta(stream, delta) {
+                                    write_ok = false;
+                                    return false;
+                                }
+                            }
+                            phase = StreamPhase::Content;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            true
+        },
+    )?;
+
+    // Flush any tail remaining in `pending`
+    if write_ok && !pending.is_empty() {
+        match phase {
+            StreamPhase::Thinking => {
+                let _ = emit_delta(stream, json!({ "reasoning_content": pending }));
+            }
+            StreamPhase::Content => {
+                let _ = emit_delta(stream, json!({ "content": pending }));
+            }
+            StreamPhase::ToolCall => {
+                if let Some(tc) =
+                    parse_single_tool_call(&pending, tool_call_idx, id, &param_types)
+                {
+                    let idx = tool_call_idx;
+                    emitted_tool_calls = true;
+                    let delta = json!({
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments
+                            }
+                        }]
+                    });
+                    let _ = emit_delta(stream, delta);
+                }
+            }
+        }
+    }
+
+    if write_ok {
+        let finish_reason = if emitted_tool_calls {
+            "tool_calls"
+        } else {
+            stats.finish_reason
+        };
+        let end_chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": finish_reason
+            }]
+        });
+        let _ = write_sse_data(stream, &end_chunk);
+
+        if req
+            .stream_options
+            .as_ref()
+            .map(|o| o.include_usage)
+            .unwrap_or(false)
+        {
+            let usage_chunk = json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_name,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": stats.prompt_tokens,
+                    "completion_tokens": stats.completion_tokens,
+                    "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": stats.cached_tokens
+                    }
+                }
+            });
+            let _ = write_sse_data(stream, &usage_chunk);
+        }
+        let _ = write_sse_done(stream);
+    }
+
+    log_request("chat", &stats, true);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_completions(
+    stream: &mut TcpStream,
+    body: &[u8],
+    id: &str,
+    hip: &HipContext,
+    model: &BonsaiModel,
+    tok: &Tokenizer,
+    state: &mut BonsaiState,
+    cache: &mut PrefixCache,
+    cfg: &ServerConfig,
+) -> Result<(), (u16, String)> {
+    let req: CompletionsReq = serde_json::from_slice(body)
+        .map_err(|e| (400, format!("Invalid JSON body: {e}")))?;
+    let model_name = req.model.unwrap_or_else(|| MODEL_ID.to_string());
+    let prompt_str = match req.prompt {
+        PromptParam::Single(s) => s,
+        PromptParam::List(mut v) => v.drain(..).next().unwrap_or_default(),
+    };
+    let prompt_tokens = tok.encode(&prompt_str, true);
+    if prompt_tokens.is_empty() {
+        return Err((400, "Prompt tokenized to 0 tokens".to_string()));
+    }
+    if prompt_tokens.len() + MAX_MTP_DRAFT + 2 >= state.max_ctx {
+        return Err((
+            400,
+            format!(
+                "Prompt length ({} tokens) exceeds server context capacity ({}). Restart with a larger -c value.",
+                prompt_tokens.len(),
+                state.max_ctx
+            ),
+        ));
+    }
+    let params = GenParams {
+        max_tokens: req.max_tokens.unwrap_or(cfg.default_max_tokens),
+        temperature: req.temperature.unwrap_or(cfg.default_temp),
+        top_k: req.top_k.unwrap_or(cfg.default_top_k),
+        top_p: req.top_p.unwrap_or(cfg.default_top_p),
+        min_p: req.min_p.unwrap_or(cfg.default_min_p),
+        seed: req.seed.unwrap_or(cfg.default_seed),
+        stops: req.stop.map(|s| s.into_vec()).unwrap_or_default(),
+    };
+    let created = unix_timestamp();
+
+    if !req.stream {
+        let mut out_text = String::new();
+        let stats = run_generation(
+            hip,
+            model,
+            tok,
+            state,
+            cache,
+            &prompt_tokens,
+            None,
+            &params,
+            cfg,
+            |piece| {
+                out_text.push_str(piece);
+                true
+            },
+        )?;
+        let resp = json!({
+            "id": id,
+            "object": "text_completion",
+            "created": created,
+            "model": model_name,
+            "choices": [{
+                "text": out_text,
+                "index": 0,
+                "logprobs": Value::Null,
+                "finish_reason": stats.finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": stats.prompt_tokens,
+                "completion_tokens": stats.completion_tokens,
+                "total_tokens": stats.prompt_tokens + stats.completion_tokens
+            }
+        });
+        log_request("cmpl", &stats, false);
+        let _ = write_json_response(stream, 200, &resp);
+        return Ok(());
+    }
+
+    write_sse_headers(stream).map_err(|e| (500, format!("write SSE headers: {e}")))?;
+    let mut write_ok = true;
+    let stats = run_generation(
+        hip,
+        model,
+        tok,
+        state,
+        cache,
+        &prompt_tokens,
+        None,
+        &params,
+        cfg,
+        |piece| {
+            let chunk = json!({
+                "id": id,
+                "object": "text_completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "text": piece,
+                    "index": 0,
+                    "logprobs": Value::Null,
+                    "finish_reason": Value::Null
+                }]
+            });
+            if write_sse_data(stream, &chunk).is_err() {
+                write_ok = false;
+                return false;
+            }
+            true
+        },
+    )?;
+
+    if write_ok {
+        let end_chunk = json!({
+            "id": id,
+            "object": "text_completion",
+            "created": created,
+            "model": model_name,
+            "choices": [{
+                "text": "",
+                "index": 0,
+                "logprobs": Value::Null,
+                "finish_reason": stats.finish_reason
+            }]
+        });
+        let _ = write_sse_data(stream, &end_chunk);
+        if req
+            .stream_options
+            .as_ref()
+            .map(|o| o.include_usage)
+            .unwrap_or(false)
+        {
+            let usage_chunk = json!({
+                "id": id,
+                "object": "text_completion",
+                "created": created,
+                "model": model_name,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": stats.prompt_tokens,
+                    "completion_tokens": stats.completion_tokens,
+                    "total_tokens": stats.prompt_tokens + stats.completion_tokens
+                }
+            });
+            let _ = write_sse_data(stream, &usage_chunk);
+        }
+        let _ = write_sse_done(stream);
+    }
+
+    log_request("cmpl", &stats, true);
+    Ok(())
+}
+
+fn log_request(kind: &str, stats: &GenStats, stream: bool) {
+    let new_prefill = stats.prompt_tokens.saturating_sub(stats.cached_tokens);
+    let pp_tps = if stats.prefill_ms > 0.0 {
+        new_prefill as f64 / (stats.prefill_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let dec_toks = stats.completion_tokens.saturating_sub(1);
+    let tg_tps = if stats.decode_ms > 0.0 && dec_toks > 0 {
+        dec_toks as f64 / (stats.decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[server/{kind}{}] prompt={} (cached={}, new={} in {:.1}ms / {:.1} tok/s) | gen={} in {:.2}s ({:.2} tok/s) | finish={}",
+        if stream { ":sse" } else { "" },
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        new_prefill,
+        stats.prefill_ms,
+        pp_tps,
+        stats.completion_tokens,
+        stats.decode_ms / 1000.0,
+        tg_tps,
+        stats.finish_reason
+    );
+}
