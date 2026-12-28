@@ -1,0 +1,4 @@
+/target
+*.gguf
+docs/.obsidian/workspace.json
+docs/.obsidian/workspace-mobile.json

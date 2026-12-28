@@ -1,0 +1,1444 @@
+//! Ternary-Bonsai-2.5-27B (qwen35 hybrid Gated DeltaNet + Full Attention + MTP)
+//! gfx1101-native GPU inference engine with HIP Graph capture & replay.
+
+#![allow(dead_code)]
+
+use crate::gguf::{GgufFile, MetaValue};
+use crate::hip::{DeviceBuf, HipContext, HipGraphExec, PinnedBuf, arg_ptr};
+use crate::repack::{
+    Pq2GpuMatrix, Q4GpuMatrix, upload_f32, upload_f32_fused, upload_pq2_fused, upload_q4_fused,
+};
+use std::ffi::c_void;
+use std::ptr;
+
+pub const N_LAYERS: usize = 64;
+pub const N_EMBD: usize = 5120;
+pub const N_FF: usize = 17408;
+pub const N_VOCAB: usize = 248320;
+pub const N_HEAD: usize = 24;
+pub const N_HEAD_KV: usize = 4;
+pub const HEAD_DIM: usize = 256;
+pub const SSM_STATE_SIZE: usize = 128;
+pub const SSM_N_GROUP: usize = 16;
+pub const SSM_DT_RANK: usize = 48;
+pub const SSM_INNER: usize = 6144;
+pub const SSM_CONV_DIM: usize = 10240;
+pub const SSM_CONV_K: usize = 4;
+pub const FULL_ATTN_INTERVAL: usize = 4;
+pub const RMS_EPS: f32 = 1e-6;
+pub const MAX_MTP_DRAFT: usize = 4; // max verify batch = 1 + MAX_MTP_DRAFT = 5
+
+pub enum LayerWeights {
+    GatedDeltaNet {
+        attn_norm: DeviceBuf,
+        qkv_gate: Pq2GpuMatrix,
+        ssm_alpha_beta: DeviceBuf,
+        ssm_conv1d: DeviceBuf,
+        ssm_dt_bias: DeviceBuf,
+        ssm_a: DeviceBuf,
+        ssm_norm: DeviceBuf,
+        ssm_out: Pq2GpuMatrix,
+        post_attn_norm: DeviceBuf,
+        ffn_gate_up: Pq2GpuMatrix,
+        ffn_down: Pq2GpuMatrix,
+    },
+    FullAttention {
+        attn_norm: DeviceBuf,
+        qkv: Pq2GpuMatrix,
+        q_norm: DeviceBuf,
+        k_norm: DeviceBuf,
+        attn_output: Pq2GpuMatrix,
+        post_attn_norm: DeviceBuf,
+        ffn_gate_up: Pq2GpuMatrix,
+        ffn_down: Pq2GpuMatrix,
+        full_attn_idx: usize,
+    },
+}
+
+pub struct MtpLayerWeights {
+    pub enorm: DeviceBuf,
+    pub hnorm: DeviceBuf,
+    pub eh_proj: Q4GpuMatrix,
+    pub attn_norm: DeviceBuf,
+    pub qkv: Q4GpuMatrix,
+    pub q_norm: DeviceBuf,
+    pub k_norm: DeviceBuf,
+    pub attn_output: Q4GpuMatrix,
+    pub post_attn_norm: DeviceBuf,
+    pub ffn_gate_up: Q4GpuMatrix,
+    pub ffn_down: Q4GpuMatrix,
+    pub shared_head_norm: DeviceBuf,
+}
+
+pub struct BonsaiModel {
+    pub token_embd: Pq2GpuMatrix,
+    pub output: Pq2GpuMatrix,
+    pub output_norm: DeviceBuf,
+    pub signs_5120: DeviceBuf,
+    pub signs_6144: DeviceBuf,
+    pub signs_17408: DeviceBuf,
+    pub layers: Vec<LayerWeights>,
+    pub mtp: Option<MtpLayerWeights>,
+}
+
+pub struct BonsaiState {
+    pub max_ctx: usize,
+    pub max_batch: usize,
+    pub kv_pos: usize,
+    pub mtp_kv_pos: usize,
+
+    pub k_caches: Vec<DeviceBuf>,
+    pub v_caches: Vec<DeviceBuf>,
+    pub mtp_k_cache: DeviceBuf,
+    pub mtp_v_cache: DeviceBuf,
+
+    pub gdn_conv_states: Vec<DeviceBuf>,
+    pub gdn_ssm_states: Vec<DeviceBuf>,
+    pub gdn_snap_conv: Vec<DeviceBuf>,
+    pub gdn_snap_ssm: Vec<DeviceBuf>,
+
+    // Activation scratch
+    pub x: DeviceBuf,
+    pub x_norm: DeviceBuf,
+    pub x_rot_f16: DeviceBuf,
+    pub qkv_buf: DeviceBuf,
+    pub gdn_qkv_conv: DeviceBuf,
+    pub gdn_alpha_beta: DeviceBuf,
+    pub attn_q: DeviceBuf,
+    pub attn_out: DeviceBuf,
+    pub rot_6144_f16: DeviceBuf,
+    pub ffn_gate_up: DeviceBuf,
+    pub ffn_mid_rot_f16: DeviceBuf,
+    pub ffn_mid_f32: DeviceBuf,
+    pub h_nextn: DeviceBuf,
+    pub logits: DeviceBuf,
+    pub tokens_dev: DeviceBuf,
+    pub pos_3d_dev: DeviceBuf,
+    pub kv_pos_dev: DeviceBuf,
+    pub mtp_kv_pos_dev: DeviceBuf,
+    pub argmax_dev: DeviceBuf,
+
+    // MTP scratch (sized for max_batch so prompt catch-up works in one batch!)
+    pub mtp_e: DeviceBuf,
+    pub mtp_enorm: DeviceBuf,
+    pub mtp_hnorm: DeviceBuf,
+    pub mtp_eh_cat: DeviceBuf,
+    pub mtp_x: DeviceBuf,
+    pub mtp_h_out: DeviceBuf,
+    pub mtp_h_saved: DeviceBuf, // [MAX_MTP_DRAFT+1, 5120] holds committed trunk h_nextn rows!
+
+    // Cached HIP graphs for zero-launch-overhead decode & MTP verify
+    pub graph_decode_m1_greedy: Option<HipGraphExec>,
+    pub graph_decode_m1_logits: Option<HipGraphExec>,
+    pub graph_verify_batch: Option<(usize, HipGraphExec)>,
+
+    // Pinned host staging
+    pub host_argmax: PinnedBuf,
+    pub host_small_in: PinnedBuf, // [16] i32 for fast async token/pos/kv_pos upload
+    pub host_logits: Vec<f32>,
+}
+
+pub fn register_all_kernels(hip: &mut HipContext) -> Result<(), String> {
+    for name in [
+        "pq2_0_gemv_m1",
+        "pq2_0_gemv_m2",
+        "pq2_0_gemv_m3",
+        "pq2_0_gemv_m4",
+        "pq2_0_gemv_m5",
+        "pq2_0_gemm_wmma_m16",
+        "pq2_0_gemm_wmma",
+        "q4_0_gemv_batch",
+        "f32_gemv_batch",
+        "embed_pq2_0_inv_hadamard",
+        "rmsnorm_sign_fwht_5120",
+        "rmsnorm_f32",
+        "swiglu_sign_fwht_f16",
+        "swiglu_f32",
+        "attn_gate_sign_fwht_6144",
+        "attn_gate_f32",
+        "gdn_norm_gate_perm_fwht_6144",
+        "gdn_conv1d_silu_l2norm",
+        "gated_delta_net_step",
+        "full_attn_qknorm_imrope_kvwrite",
+        "full_attn_flash",
+        "concat_2_5120",
+        "argmax_vocab_f32",
+        "bf16_gemm_wmma",
+        "vit_layernorm_f32",
+        "vit_rope_2d_qkv",
+        "vit_attention_f32",
+    ] {
+        hip.register_kernel(name)?;
+    }
+    Ok(())
+}
+
+impl BonsaiModel {
+    pub fn load(hip: &HipContext, gguf: &GgufFile, load_mtp: bool) -> Result<Self, String> {
+        let arch = gguf
+            .meta
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if arch != "qwen35" {
+            return Err(format!("Expected qwen35 architecture, got '{arch}'"));
+        }
+
+        let sign_widths = match gguf.meta.get("prism.hadamard.sign_widths") {
+            Some(MetaValue::ArrayU32(v)) => v.clone(),
+            Some(MetaValue::ArrayI32(v)) => v.iter().map(|&x| x as u32).collect(),
+            _ => return Err("Missing prism.hadamard.sign_widths".to_string()),
+        };
+        let sign_values = match gguf.meta.get("prism.hadamard.sign_values") {
+            Some(MetaValue::ArrayI32(v)) => v,
+            _ => return Err("Missing prism.hadamard.sign_values".to_string()),
+        };
+
+        let mut s5120 = None;
+        let mut s6144 = None;
+        let mut s17408 = None;
+        let mut off = 0usize;
+        for w in sign_widths {
+            let w = w as usize;
+            let vec_f32: Vec<f32> = sign_values[off..off + w].iter().map(|&v| v as f32).collect();
+            off += w;
+            let buf = hip.alloc(w * 4)?;
+            hip.upload(&buf, &vec_f32)?;
+            match w {
+                5120 => s5120 = Some(buf),
+                6144 => s6144 = Some(buf),
+                17408 => s17408 = Some(buf),
+                _ => {}
+            }
+        }
+        let signs_5120 = s5120.ok_or("Missing Hadamard signs for width 5120")?;
+        let signs_6144 = s6144.ok_or("Missing Hadamard signs for width 6144")?;
+        let signs_17408 = s17408.ok_or("Missing Hadamard signs for width 17408")?;
+
+        let token_embd = upload_pq2_fused(hip, gguf, &["token_embd.weight"], false)?;
+        let output = upload_pq2_fused(hip, gguf, &["output.weight"], true)?;
+        let output_norm = upload_f32(hip, gguf, "output_norm.weight")?;
+
+        let mut layers = Vec::with_capacity(N_LAYERS);
+        let mut full_attn_idx = 0usize;
+        for il in 0..N_LAYERS {
+            let is_full_attn = (il + 1) % FULL_ATTN_INTERVAL == 0;
+            let p = |s: &str| format!("blk.{il}.{s}");
+            if is_full_attn {
+                let qn = p("attn_q.weight");
+                let kn = p("attn_k.weight");
+                let vn = p("attn_v.weight");
+                let gn = p("ffn_gate.weight");
+                let un = p("ffn_up.weight");
+                let dn = p("ffn_down.weight");
+                let on = p("attn_output.weight");
+                layers.push(LayerWeights::FullAttention {
+                    attn_norm: upload_f32(hip, gguf, &p("attn_norm.weight"))?,
+                    qkv: upload_pq2_fused(hip, gguf, &[&qn, &kn, &vn], true)?,
+                    q_norm: upload_f32(hip, gguf, &p("attn_q_norm.weight"))?,
+                    k_norm: upload_f32(hip, gguf, &p("attn_k_norm.weight"))?,
+                    attn_output: upload_pq2_fused(hip, gguf, &[&on], true)?,
+                    post_attn_norm: upload_f32(hip, gguf, &p("post_attention_norm.weight"))?,
+                    ffn_gate_up: upload_pq2_fused(hip, gguf, &[&gn, &un], true)?,
+                    ffn_down: upload_pq2_fused(hip, gguf, &[&dn], true)?,
+                    full_attn_idx,
+                });
+                full_attn_idx += 1;
+            } else {
+                let qkvn = p("attn_qkv.weight");
+                let gaten = p("attn_gate.weight");
+                let alphan = p("ssm_alpha.weight");
+                let betan = p("ssm_beta.weight");
+                let outn = p("ssm_out.weight");
+                let gn = p("ffn_gate.weight");
+                let un = p("ffn_up.weight");
+                let dn = p("ffn_down.weight");
+                layers.push(LayerWeights::GatedDeltaNet {
+                    attn_norm: upload_f32(hip, gguf, &p("attn_norm.weight"))?,
+                    qkv_gate: upload_pq2_fused(hip, gguf, &[&qkvn, &gaten], true)?,
+                    ssm_alpha_beta: upload_f32_fused(hip, gguf, &[&alphan, &betan])?,
+                    ssm_conv1d: upload_f32(hip, gguf, &p("ssm_conv1d.weight"))?,
+                    ssm_dt_bias: upload_f32(hip, gguf, &p("ssm_dt.bias"))?,
+                    ssm_a: upload_f32(hip, gguf, &p("ssm_a"))?,
+                    ssm_norm: upload_f32(hip, gguf, &p("ssm_norm.weight"))?,
+                    ssm_out: upload_pq2_fused(hip, gguf, &[&outn], true)?,
+                    post_attn_norm: upload_f32(hip, gguf, &p("post_attention_norm.weight"))?,
+                    ffn_gate_up: upload_pq2_fused(hip, gguf, &[&gn, &un], true)?,
+                    ffn_down: upload_pq2_fused(hip, gguf, &[&dn], true)?,
+                });
+            }
+        }
+
+        let mtp = if load_mtp && gguf.tensors.contains_key("blk.64.nextn.eh_proj.weight") {
+            Some(MtpLayerWeights {
+                enorm: upload_f32(hip, gguf, "blk.64.nextn.enorm.weight")?,
+                hnorm: upload_f32(hip, gguf, "blk.64.nextn.hnorm.weight")?,
+                eh_proj: upload_q4_fused(hip, gguf, &["blk.64.nextn.eh_proj.weight"])?,
+                attn_norm: upload_f32(hip, gguf, "blk.64.attn_norm.weight")?,
+                qkv: upload_q4_fused(
+                    hip,
+                    gguf,
+                    &[
+                        "blk.64.attn_q.weight",
+                        "blk.64.attn_k.weight",
+                        "blk.64.attn_v.weight",
+                    ],
+                )?,
+                q_norm: upload_f32(hip, gguf, "blk.64.attn_q_norm.weight")?,
+                k_norm: upload_f32(hip, gguf, "blk.64.attn_k_norm.weight")?,
+                attn_output: upload_q4_fused(hip, gguf, &["blk.64.attn_output.weight"])?,
+                post_attn_norm: upload_f32(hip, gguf, "blk.64.post_attention_norm.weight")?,
+                ffn_gate_up: upload_q4_fused(
+                    hip,
+                    gguf,
+                    &["blk.64.ffn_gate.weight", "blk.64.ffn_up.weight"],
+                )?,
+                ffn_down: upload_q4_fused(hip, gguf, &["blk.64.ffn_down.weight"])?,
+                shared_head_norm: upload_f32(hip, gguf, "blk.64.nextn.shared_head_norm.weight")?,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            token_embd,
+            output,
+            output_norm,
+            signs_5120,
+            signs_6144,
+            signs_17408,
+            layers,
+            mtp,
+        })
+    }
+}
+
+impl BonsaiState {
+    pub fn new(hip: &HipContext, max_ctx: usize, max_batch: usize, enable_mtp: bool) -> Result<Self, String> {
+        let kv_bytes = max_ctx * N_HEAD_KV * HEAD_DIM * 2;
+        let mut k_caches = Vec::with_capacity(16);
+        let mut v_caches = Vec::with_capacity(16);
+        for _ in 0..16 {
+            k_caches.push(hip.alloc_zeroed(kv_bytes)?);
+            v_caches.push(hip.alloc_zeroed(kv_bytes)?);
+        }
+        let mtp_kv_bytes = if enable_mtp { kv_bytes } else { 16 };
+        let mtp_k_cache = hip.alloc_zeroed(mtp_kv_bytes)?;
+        let mtp_v_cache = hip.alloc_zeroed(mtp_kv_bytes)?;
+
+        let n_gdn = 48;
+        let conv_bytes = SSM_CONV_DIM * (SSM_CONV_K - 1) * 4;
+        let ssm_bytes = SSM_DT_RANK * SSM_STATE_SIZE * SSM_STATE_SIZE * 4;
+        let snap_slots = MAX_MTP_DRAFT + 1;
+
+        let mut gdn_conv_states = Vec::with_capacity(n_gdn);
+        let mut gdn_ssm_states = Vec::with_capacity(n_gdn);
+        let mut gdn_snap_conv = Vec::with_capacity(n_gdn);
+        let mut gdn_snap_ssm = Vec::with_capacity(n_gdn);
+        for _ in 0..n_gdn {
+            gdn_conv_states.push(hip.alloc_zeroed(conv_bytes)?);
+            gdn_ssm_states.push(hip.alloc_zeroed(ssm_bytes)?);
+            if enable_mtp {
+                gdn_snap_conv.push(hip.alloc(conv_bytes * snap_slots)?);
+                gdn_snap_ssm.push(hip.alloc(ssm_bytes * snap_slots)?);
+            }
+        }
+
+        let mb = max_batch.max(snap_slots);
+        let mtp_mb = if enable_mtp { mb } else { 1 };
+        Ok(Self {
+            max_ctx,
+            max_batch: mb,
+            kv_pos: 0,
+            mtp_kv_pos: 0,
+            k_caches,
+            v_caches,
+            mtp_k_cache,
+            mtp_v_cache,
+            gdn_conv_states,
+            gdn_ssm_states,
+            gdn_snap_conv,
+            gdn_snap_ssm,
+            x: hip.alloc(mb * N_EMBD * 4)?,
+            x_norm: hip.alloc(mb * N_EMBD * 4)?,
+            x_rot_f16: hip.alloc(mb * N_EMBD * 2)?,
+            qkv_buf: hip.alloc(mb * 16384 * 4)?,
+            gdn_qkv_conv: hip.alloc(mb * SSM_CONV_DIM * 4)?,
+            gdn_alpha_beta: hip.alloc(mb * (SSM_DT_RANK * 2) * 4)?,
+            attn_q: hip.alloc(mb * (N_HEAD * HEAD_DIM) * 4)?,
+            attn_out: hip.alloc(mb * (N_HEAD * HEAD_DIM) * 4)?,
+            rot_6144_f16: hip.alloc(mb * 6144 * 2)?,
+            ffn_gate_up: hip.alloc(mb * (2 * N_FF) * 4)?,
+            ffn_mid_rot_f16: hip.alloc(mb * N_FF * 2)?,
+            ffn_mid_f32: hip.alloc(mb * N_FF * 4)?,
+            h_nextn: hip.alloc(mb * N_EMBD * 4)?,
+            logits: hip.alloc(snap_slots * N_VOCAB * 4)?,
+            tokens_dev: hip.alloc(mb * 4)?,
+            pos_3d_dev: hip.alloc(mb * 3 * 4)?,
+            kv_pos_dev: hip.alloc_zeroed(16)?,
+            mtp_kv_pos_dev: hip.alloc_zeroed(16)?,
+            argmax_dev: hip.alloc(snap_slots * 4)?,
+            mtp_e: hip.alloc(mtp_mb * N_EMBD * 4)?,
+            mtp_enorm: hip.alloc(mtp_mb * N_EMBD * 4)?,
+            mtp_hnorm: hip.alloc(mtp_mb * N_EMBD * 4)?,
+            mtp_eh_cat: hip.alloc(mtp_mb * 2 * N_EMBD * 4)?,
+            mtp_x: hip.alloc(mtp_mb * N_EMBD * 4)?,
+            mtp_h_out: hip.alloc(snap_slots * N_EMBD * 4)?,
+            mtp_h_saved: hip.alloc(snap_slots * N_EMBD * 4)?,
+            graph_decode_m1_greedy: None,
+            graph_decode_m1_logits: None,
+            graph_verify_batch: None,
+            host_argmax: hip.alloc_pinned(snap_slots * 4)?,
+            host_small_in: hip.alloc_pinned(64)?,
+            host_logits: vec![0.0f32; N_VOCAB],
+        })
+    }
+
+    pub fn rollback_gdn_to_slot(&self, hip: &HipContext, slot: usize) -> Result<(), String> {
+        let conv_bytes = SSM_CONV_DIM * (SSM_CONV_K - 1) * 4;
+        let ssm_bytes = SSM_DT_RANK * SSM_STATE_SIZE * SSM_STATE_SIZE * 4;
+        for i in 0..48 {
+            hip.copy_d2d(
+                self.gdn_conv_states[i].ptr(),
+                self.gdn_snap_conv[i].ptr_at(slot * conv_bytes),
+                conv_bytes,
+            )?;
+            hip.copy_d2d(
+                self.gdn_ssm_states[i].ptr(),
+                self.gdn_snap_ssm[i].ptr_at(slot * ssm_bytes),
+                ssm_bytes,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Low-level kernel launch wrappers
+// ============================================================================
+
+#[inline]
+pub fn launch_pq2_matmul(
+    hip: &HipContext,
+    w: &Pq2GpuMatrix,
+    x_f16: *mut c_void,
+    residual: *mut c_void,
+    out: *mut c_void,
+    m: usize,
+) -> Result<(), String> {
+    let mut qs_p = w.qs.ptr();
+    let mut sc_p = w.scales.ptr();
+    let mut x_p = x_f16;
+    let mut res_p = residual;
+    let mut out_p = out;
+    let mut k = w.k as i32;
+    let mut n = w.n as i32;
+
+    if m == 1 {
+        let grid_x = ((w.n + 15) / 16) as u32;
+        let mut args = [
+            arg_ptr(&mut qs_p),
+            arg_ptr(&mut sc_p),
+            arg_ptr(&mut x_p),
+            arg_ptr(&mut res_p),
+            arg_ptr(&mut out_p),
+            arg_ptr(&mut k),
+            arg_ptr(&mut n),
+        ];
+        hip.launch(hip.kernel("pq2_0_gemv_m1"), (grid_x, 1, 1), (128, 1, 1), 0, &mut args)
+    } else if m <= 5 {
+        let kname = match m {
+            2 => "pq2_0_gemv_m2",
+            3 => "pq2_0_gemv_m3",
+            4 => "pq2_0_gemv_m4",
+            5 => "pq2_0_gemv_m5",
+            _ => unreachable!(),
+        };
+        let grid_x = ((w.n + 15) / 16) as u32;
+        let mut args = [
+            arg_ptr(&mut qs_p),
+            arg_ptr(&mut sc_p),
+            arg_ptr(&mut x_p),
+            arg_ptr(&mut res_p),
+            arg_ptr(&mut out_p),
+            arg_ptr(&mut k),
+            arg_ptr(&mut n),
+        ];
+        hip.launch(hip.kernel(kname), (grid_x, 1, 1), (128, 1, 1), 0, &mut args)
+    } else if m <= 16 {
+        let mut mi = m as i32;
+        let grid_x = ((w.n + 63) / 64) as u32;
+        let mut args = [
+            arg_ptr(&mut qs_p),
+            arg_ptr(&mut sc_p),
+            arg_ptr(&mut x_p),
+            arg_ptr(&mut res_p),
+            arg_ptr(&mut out_p),
+            arg_ptr(&mut k),
+            arg_ptr(&mut n),
+            arg_ptr(&mut mi),
+        ];
+        hip.launch(
+            hip.kernel("pq2_0_gemm_wmma_m16"),
+            (grid_x, 1, 1),
+            (128, 1, 1),
+            0,
+            &mut args,
+        )
+    } else {
+        // Coalesced LDS-staged 64x64 WMMA 16x16x16 FP16!
+        let mut mi = m as i32;
+        let grid_x = ((w.n + 63) / 64) as u32;
+        let grid_y = ((m + 63) / 64) as u32;
+        let mut args = [
+            arg_ptr(&mut qs_p),
+            arg_ptr(&mut sc_p),
+            arg_ptr(&mut x_p),
+            arg_ptr(&mut res_p),
+            arg_ptr(&mut out_p),
+            arg_ptr(&mut k),
+            arg_ptr(&mut n),
+            arg_ptr(&mut mi),
+        ];
+        hip.launch(
+            hip.kernel("pq2_0_gemm_wmma"),
+            (grid_x, grid_y, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )
+    }
+}
+
+#[inline]
+pub fn launch_q4_matmul(
+    hip: &HipContext,
+    w: &Q4GpuMatrix,
+    x_f32: *mut c_void,
+    residual: *mut c_void,
+    out: *mut c_void,
+    m: usize,
+) -> Result<(), String> {
+    let mut qs_p = w.qs.ptr();
+    let mut sc_p = w.scales.ptr();
+    let mut x_p = x_f32;
+    let mut res_p = residual;
+    let mut out_p = out;
+    let mut k = w.k as i32;
+    let mut n = w.n as i32;
+    let mut mi = m as i32;
+    // 4 waves x 2 rows = 8 rows per workgroup
+    let grid_x = ((w.n + 7) / 8) as u32;
+    let mut args = [
+        arg_ptr(&mut qs_p),
+        arg_ptr(&mut sc_p),
+        arg_ptr(&mut x_p),
+        arg_ptr(&mut res_p),
+        arg_ptr(&mut out_p),
+        arg_ptr(&mut k),
+        arg_ptr(&mut n),
+        arg_ptr(&mut mi),
+    ];
+    hip.launch(
+        hip.kernel("q4_0_gemv_batch"),
+        (grid_x, 1, 1),
+        (128, 1, 1),
+        0,
+        &mut args,
+    )
+}
+
+#[inline]
+pub fn launch_rmsnorm_fwht_5120(
+    hip: &HipContext,
+    x: *mut c_void,
+    w: *mut c_void,
+    signs: *mut c_void,
+    out_rot_f16: *mut c_void,
+    out_norm_f32: *mut c_void,
+    m: usize,
+) -> Result<(), String> {
+    let mut xp = x;
+    let mut wp = w;
+    let mut sp = signs;
+    let mut rp = out_rot_f16;
+    let mut np = out_norm_f32;
+    let mut eps = RMS_EPS;
+    let mut args = [
+        arg_ptr(&mut xp),
+        arg_ptr(&mut wp),
+        arg_ptr(&mut sp),
+        arg_ptr(&mut rp),
+        arg_ptr(&mut np),
+        arg_ptr(&mut eps),
+    ];
+    hip.launch(
+        hip.kernel("rmsnorm_sign_fwht_5120"),
+        (m as u32, 1, 1),
+        (256, 1, 1),
+        0,
+        &mut args,
+    )
+}
+
+#[inline]
+fn launch_rmsnorm_f32(
+    hip: &HipContext,
+    x: *mut c_void,
+    w: *mut c_void,
+    out: *mut c_void,
+    dim: usize,
+    m: usize,
+) -> Result<(), String> {
+    let mut xp = x;
+    let mut wp = w;
+    let mut op = out;
+    let mut d = dim as i32;
+    let mut eps = RMS_EPS;
+    let mut args = [
+        arg_ptr(&mut xp),
+        arg_ptr(&mut wp),
+        arg_ptr(&mut op),
+        arg_ptr(&mut d),
+        arg_ptr(&mut eps),
+    ];
+    hip.launch(
+        hip.kernel("rmsnorm_f32"),
+        (m as u32, 1, 1),
+        (256, 1, 1),
+        0,
+        &mut args,
+    )
+}
+
+#[inline]
+pub fn launch_embed_tokens(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    tokens_dev: *mut c_void,
+    out_f32: *mut c_void,
+    m: usize,
+) -> Result<(), String> {
+    let mut qs_p = model.token_embd.qs.ptr();
+    let mut sc_p = model.token_embd.scales.ptr();
+    let mut signs_p = model.signs_5120.ptr();
+    let mut tok_p = tokens_dev;
+    let mut out_p = out_f32;
+    let mut hdim = N_EMBD as i32;
+    let mut args = [
+        arg_ptr(&mut qs_p),
+        arg_ptr(&mut sc_p),
+        arg_ptr(&mut signs_p),
+        arg_ptr(&mut tok_p),
+        arg_ptr(&mut out_p),
+        arg_ptr(&mut hdim),
+    ];
+    hip.launch(
+        hip.kernel("embed_pq2_0_inv_hadamard"),
+        (5, m as u32, 1),
+        (256, 1, 1),
+        0,
+        &mut args,
+    )
+}
+
+#[inline]
+fn launch_argmax(hip: &HipContext, logits: *mut c_void, out_ids: *mut c_void, count: usize) -> Result<(), String> {
+    let mut lp = logits;
+    let mut op = out_ids;
+    let mut vocab = N_VOCAB as i32;
+    let mut args = [arg_ptr(&mut lp), arg_ptr(&mut op), arg_ptr(&mut vocab)];
+    hip.launch(
+        hip.kernel("argmax_vocab_f32"),
+        (count as u32, 1, 1),
+        (1024, 1, 1),
+        0,
+        &mut args,
+    )
+}
+
+// ============================================================================
+// Core Trunk Kernel Enqueue (Pure GPU ops — 100% HIP-Graph-capturable!)
+// ============================================================================
+fn enqueue_trunk_body(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    state: &BonsaiState,
+    m: usize,
+    compute_logits_count: usize,
+    record_gdn_snaps: bool,
+    run_argmax: bool,
+) -> Result<(), String> {
+    let mut gdn_idx = 0usize;
+
+    for layer in &model.layers {
+        match layer {
+            LayerWeights::GatedDeltaNet {
+                attn_norm,
+                qkv_gate,
+                ssm_alpha_beta,
+                ssm_conv1d,
+                ssm_dt_bias,
+                ssm_a,
+                ssm_norm,
+                ssm_out,
+                post_attn_norm,
+                ffn_gate_up,
+                ffn_down,
+            } => {
+                launch_rmsnorm_fwht_5120(
+                    hip,
+                    state.x.ptr(),
+                    attn_norm.ptr(),
+                    model.signs_5120.ptr(),
+                    state.x_rot_f16.ptr(),
+                    state.x_norm.ptr(),
+                    m,
+                )?;
+                launch_pq2_matmul(
+                    hip,
+                    qkv_gate,
+                    state.x_rot_f16.ptr(),
+                    ptr::null_mut(),
+                    state.qkv_buf.ptr(),
+                    m,
+                )?;
+                {
+                    let mut wp = ssm_alpha_beta.ptr();
+                    let mut xp = state.x_norm.ptr();
+                    let mut op = state.gdn_alpha_beta.ptr();
+                    let mut k = N_EMBD as i32;
+                    let mut n = (SSM_DT_RANK * 2) as i32;
+                    let mut mi = m as i32;
+                    let mut args = [
+                        arg_ptr(&mut wp),
+                        arg_ptr(&mut xp),
+                        arg_ptr(&mut op),
+                        arg_ptr(&mut k),
+                        arg_ptr(&mut n),
+                        arg_ptr(&mut mi),
+                    ];
+                    hip.launch(
+                        hip.kernel("f32_gemv_batch"),
+                        (((SSM_DT_RANK * 2 + 3) / 4) as u32, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &mut args,
+                    )?;
+                }
+                {
+                    let mut qkv_p = state.qkv_buf.ptr();
+                    let mut cw_p = ssm_conv1d.ptr();
+                    let mut cs_p = state.gdn_conv_states[gdn_idx].ptr();
+                    let mut snap_p = if record_gdn_snaps {
+                        state.gdn_snap_conv[gdn_idx].ptr()
+                    } else {
+                        ptr::null_mut()
+                    };
+                    let mut out_p = state.gdn_qkv_conv.ptr();
+                    let mut mi = m as i32;
+                    let mut eps = RMS_EPS;
+                    let mut args = [
+                        arg_ptr(&mut qkv_p),
+                        arg_ptr(&mut cw_p),
+                        arg_ptr(&mut cs_p),
+                        arg_ptr(&mut snap_p),
+                        arg_ptr(&mut out_p),
+                        arg_ptr(&mut mi),
+                        arg_ptr(&mut eps),
+                    ];
+                    hip.launch(
+                        hip.kernel("gdn_conv1d_silu_l2norm"),
+                        (80, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &mut args,
+                    )?;
+                }
+                {
+                    let mut qkv_p = state.gdn_qkv_conv.ptr();
+                    let mut ab_p = state.gdn_alpha_beta.ptr();
+                    let mut dt_p = ssm_dt_bias.ptr();
+                    let mut a_p = ssm_a.ptr();
+                    let mut st_p = state.gdn_ssm_states[gdn_idx].ptr();
+                    let mut snap_p = if record_gdn_snaps {
+                        state.gdn_snap_ssm[gdn_idx].ptr()
+                    } else {
+                        ptr::null_mut()
+                    };
+                    let mut out_p = state.attn_out.ptr();
+                    let mut mi = m as i32;
+                    let mut args = [
+                        arg_ptr(&mut qkv_p),
+                        arg_ptr(&mut ab_p),
+                        arg_ptr(&mut dt_p),
+                        arg_ptr(&mut a_p),
+                        arg_ptr(&mut st_p),
+                        arg_ptr(&mut snap_p),
+                        arg_ptr(&mut out_p),
+                        arg_ptr(&mut mi),
+                    ];
+                    hip.launch(
+                        hip.kernel("gated_delta_net_step"),
+                        (48, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &mut args,
+                    )?;
+                }
+                {
+                    let mut go_p = state.attn_out.ptr();
+                    let mut qkvz_p = state.qkv_buf.ptr();
+                    let mut nw_p = ssm_norm.ptr();
+                    let mut sg_p = model.signs_6144.ptr();
+                    let mut out_p = state.rot_6144_f16.ptr();
+                    let mut eps = RMS_EPS;
+                    let mut args = [
+                        arg_ptr(&mut go_p),
+                        arg_ptr(&mut qkvz_p),
+                        arg_ptr(&mut nw_p),
+                        arg_ptr(&mut sg_p),
+                        arg_ptr(&mut out_p),
+                        arg_ptr(&mut eps),
+                    ];
+                    hip.launch(
+                        hip.kernel("gdn_norm_gate_perm_fwht_6144"),
+                        (6, m as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        &mut args,
+                    )?;
+                }
+                launch_pq2_matmul(
+                    hip,
+                    ssm_out,
+                    state.rot_6144_f16.ptr(),
+                    state.x.ptr(),
+                    state.x.ptr(),
+                    m,
+                )?;
+                launch_rmsnorm_fwht_5120(
+                    hip,
+                    state.x.ptr(),
+                    post_attn_norm.ptr(),
+                    model.signs_5120.ptr(),
+                    state.x_rot_f16.ptr(),
+                    ptr::null_mut(),
+                    m,
+                )?;
+                launch_pq2_matmul(
+                    hip,
+                    ffn_gate_up,
+                    state.x_rot_f16.ptr(),
+                    ptr::null_mut(),
+                    state.ffn_gate_up.ptr(),
+                    m,
+                )?;
+                {
+                    let mut gu_p = state.ffn_gate_up.ptr();
+                    let mut sg_p = model.signs_17408.ptr();
+                    let mut out_p = state.ffn_mid_rot_f16.ptr();
+                    let mut nff = N_FF as i32;
+                    let mut args = [
+                        arg_ptr(&mut gu_p),
+                        arg_ptr(&mut sg_p),
+                        arg_ptr(&mut out_p),
+                        arg_ptr(&mut nff),
+                    ];
+                    hip.launch(
+                        hip.kernel("swiglu_sign_fwht_f16"),
+                        (17, m as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        &mut args,
+                    )?;
+                }
+                launch_pq2_matmul(
+                    hip,
+                    ffn_down,
+                    state.ffn_mid_rot_f16.ptr(),
+                    state.x.ptr(),
+                    state.x.ptr(),
+                    m,
+                )?;
+                gdn_idx += 1;
+            }
+
+            LayerWeights::FullAttention {
+                attn_norm,
+                qkv,
+                q_norm,
+                k_norm,
+                attn_output,
+                post_attn_norm,
+                ffn_gate_up,
+                ffn_down,
+                full_attn_idx,
+            } => {
+                launch_rmsnorm_fwht_5120(
+                    hip,
+                    state.x.ptr(),
+                    attn_norm.ptr(),
+                    model.signs_5120.ptr(),
+                    state.x_rot_f16.ptr(),
+                    ptr::null_mut(),
+                    m,
+                )?;
+                launch_pq2_matmul(
+                    hip,
+                    qkv,
+                    state.x_rot_f16.ptr(),
+                    ptr::null_mut(),
+                    state.qkv_buf.ptr(),
+                    m,
+                )?;
+                {
+                    let mut qkv_p = state.qkv_buf.ptr();
+                    let mut qnw_p = q_norm.ptr();
+                    let mut knw_p = k_norm.ptr();
+                    let mut pos_p = state.pos_3d_dev.ptr();
+                    let mut qo_p = state.attn_q.ptr();
+                    let mut kc_p = state.k_caches[*full_attn_idx].ptr();
+                    let mut vc_p = state.v_caches[*full_attn_idx].ptr();
+                    let mut kvp_p = state.kv_pos_dev.ptr();
+                    let mut eps = RMS_EPS;
+                    let mut args = [
+                        arg_ptr(&mut qkv_p),
+                        arg_ptr(&mut qnw_p),
+                        arg_ptr(&mut knw_p),
+                        arg_ptr(&mut pos_p),
+                        arg_ptr(&mut qo_p),
+                        arg_ptr(&mut kc_p),
+                        arg_ptr(&mut vc_p),
+                        arg_ptr(&mut kvp_p),
+                        arg_ptr(&mut eps),
+                    ];
+                    hip.launch(
+                        hip.kernel("full_attn_qknorm_imrope_kvwrite"),
+                        (28, m as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        &mut args,
+                    )?;
+                }
+                {
+                    let mut q_p = state.attn_q.ptr();
+                    let mut kc_p = state.k_caches[*full_attn_idx].ptr();
+                    let mut vc_p = state.v_caches[*full_attn_idx].ptr();
+                    let mut out_p = state.attn_out.ptr();
+                    let mut kvp_p = state.kv_pos_dev.ptr();
+                    let mut mi = m as i32;
+                    let mut args = [
+                        arg_ptr(&mut q_p),
+                        arg_ptr(&mut kc_p),
+                        arg_ptr(&mut vc_p),
+                        arg_ptr(&mut out_p),
+                        arg_ptr(&mut kvp_p),
+                        arg_ptr(&mut mi),
+                    ];
+                    hip.launch(
+                        hip.kernel("full_attn_flash"),
+                        (24, m as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        &mut args,
+                    )?;
+                }
+                {
+                    let mut ao_p = state.attn_out.ptr();
+                    let mut qkv_p = state.qkv_buf.ptr();
+                    let mut sg_p = model.signs_6144.ptr();
+                    let mut out_p = state.rot_6144_f16.ptr();
+                    let mut qkv_stride = 14336i32;
+                    let mut args = [
+                        arg_ptr(&mut ao_p),
+                        arg_ptr(&mut qkv_p),
+                        arg_ptr(&mut sg_p),
+                        arg_ptr(&mut out_p),
+                        arg_ptr(&mut qkv_stride),
+                    ];
+                    hip.launch(
+                        hip.kernel("attn_gate_sign_fwht_6144"),
+                        (6, m as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        &mut args,
+                    )?;
+                }
+                launch_pq2_matmul(
+                    hip,
+                    attn_output,
+                    state.rot_6144_f16.ptr(),
+                    state.x.ptr(),
+                    state.x.ptr(),
+                    m,
+                )?;
+                launch_rmsnorm_fwht_5120(
+                    hip,
+                    state.x.ptr(),
+                    post_attn_norm.ptr(),
+                    model.signs_5120.ptr(),
+                    state.x_rot_f16.ptr(),
+                    ptr::null_mut(),
+                    m,
+                )?;
+                launch_pq2_matmul(
+                    hip,
+                    ffn_gate_up,
+                    state.x_rot_f16.ptr(),
+                    ptr::null_mut(),
+                    state.ffn_gate_up.ptr(),
+                    m,
+                )?;
+                {
+                    let mut gu_p = state.ffn_gate_up.ptr();
+                    let mut sg_p = model.signs_17408.ptr();
+                    let mut out_p = state.ffn_mid_rot_f16.ptr();
+                    let mut nff = N_FF as i32;
+                    let mut args = [
+                        arg_ptr(&mut gu_p),
+                        arg_ptr(&mut sg_p),
+                        arg_ptr(&mut out_p),
+                        arg_ptr(&mut nff),
+                    ];
+                    hip.launch(
+                        hip.kernel("swiglu_sign_fwht_f16"),
+                        (17, m as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        &mut args,
+                    )?;
+                }
+                launch_pq2_matmul(
+                    hip,
+                    ffn_down,
+                    state.ffn_mid_rot_f16.ptr(),
+                    state.x.ptr(),
+                    state.x.ptr(),
+                    m,
+                )?;
+            }
+        }
+    }
+
+    if compute_logits_count > 0 {
+        let start_row = m - compute_logits_count;
+        if start_row > 0 {
+            launch_rmsnorm_f32(
+                hip,
+                state.x.ptr(),
+                model.output_norm.ptr(),
+                state.h_nextn.ptr(),
+                N_EMBD,
+                start_row,
+            )?;
+        }
+        launch_rmsnorm_fwht_5120(
+            hip,
+            state.x.ptr_at(start_row * N_EMBD * 4),
+            model.output_norm.ptr(),
+            model.signs_5120.ptr(),
+            state.x_rot_f16.ptr(),
+            state.h_nextn.ptr_at(start_row * N_EMBD * 4),
+            compute_logits_count,
+        )?;
+        launch_pq2_matmul(
+            hip,
+            &model.output,
+            state.x_rot_f16.ptr(),
+            ptr::null_mut(),
+            state.logits.ptr(),
+            compute_logits_count,
+        )?;
+        if run_argmax {
+            launch_argmax(hip, state.logits.ptr(), state.argmax_dev.ptr(), compute_logits_count)?;
+        }
+    } else {
+        launch_rmsnorm_f32(
+            hip,
+            state.x.ptr(),
+            model.output_norm.ptr(),
+            state.h_nextn.ptr(),
+            N_EMBD,
+            m,
+        )?;
+    }
+
+    Ok(())
+}
+
+pub fn forward_trunk_from_x(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    state: &mut BonsaiState,
+    m: usize,
+    compute_logits_count: usize,
+    record_gdn_snaps: bool,
+) -> Result<(), String> {
+    assert!(m >= 1 && m <= state.max_batch);
+    assert!(state.kv_pos + m <= state.max_ctx, "Context length exceeded");
+
+    let kv_pos_i32 = [state.kv_pos as i32];
+    hip.upload_async(&state.kv_pos_dev, &kv_pos_i32)?;
+    enqueue_trunk_body(hip, model, state, m, compute_logits_count, record_gdn_snaps, false)?;
+    state.kv_pos += m;
+    Ok(())
+}
+
+/// Fast HIP-Graph-accelerated single-token decode (greedy or logits)!
+pub fn decode_step_m1(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    state: &mut BonsaiState,
+    token: u32,
+    pos_3d: [i32; 3],
+    greedy: bool,
+    use_graph: bool,
+) -> Result<Option<u32>, String> {
+    assert!(state.kv_pos + 1 <= state.max_ctx);
+
+    // Stage token, pos_3d, kv_pos into pinned memory & upload async
+    {
+        let s = state.host_small_in.as_mut_slice::<i32>(5);
+        s[0] = token as i32;
+        s[1] = pos_3d[0];
+        s[2] = pos_3d[1];
+        s[3] = pos_3d[2];
+        s[4] = state.kv_pos as i32;
+    }
+    let s = state.host_small_in.as_slice::<i32>(5);
+    hip.upload_async(&state.tokens_dev, &s[0..1])?;
+    hip.upload_async(&state.pos_3d_dev, &s[1..4])?;
+    hip.upload_async(&state.kv_pos_dev, &s[4..5])?;
+
+    if use_graph {
+        let need_capture = if greedy {
+            state.graph_decode_m1_greedy.is_none()
+        } else {
+            state.graph_decode_m1_logits.is_none()
+        };
+        if need_capture {
+            hip.sync()?;
+            hip.begin_capture()?;
+            launch_embed_tokens(hip, model, state.tokens_dev.ptr(), state.x.ptr(), 1)?;
+            enqueue_trunk_body(hip, model, state, 1, 1, false, greedy)?;
+            let exec = hip.end_capture()?;
+            if greedy {
+                state.graph_decode_m1_greedy = Some(exec);
+            } else {
+                state.graph_decode_m1_logits = Some(exec);
+            }
+        }
+        let g = if greedy {
+            state.graph_decode_m1_greedy.as_ref().unwrap()
+        } else {
+            state.graph_decode_m1_logits.as_ref().unwrap()
+        };
+        hip.launch_graph(g)?;
+    } else {
+        launch_embed_tokens(hip, model, state.tokens_dev.ptr(), state.x.ptr(), 1)?;
+        enqueue_trunk_body(hip, model, state, 1, 1, false, greedy)?;
+    }
+
+    state.kv_pos += 1;
+
+    if greedy {
+        let out_slice = state.host_argmax.as_mut_slice::<i32>(1);
+        hip.download_async(out_slice, &state.argmax_dev)?;
+        hip.sync()?;
+        Ok(Some(state.host_argmax.as_slice::<i32>(1)[0] as u32))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Fast HIP-Graph-accelerated MTP verification pass for M = 2..5 tokens (with GDN snapshots + GPU argmax)!
+pub fn verify_batch_mtp(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    state: &mut BonsaiState,
+    tokens: &[u32],
+    pos_3d: &[[i32; 3]],
+    use_graph: bool,
+) -> Result<Vec<u32>, String> {
+    let m = tokens.len();
+    assert!(m >= 2 && m <= MAX_MTP_DRAFT + 1);
+    assert!(state.kv_pos + m <= state.max_ctx);
+
+    let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+    let pos_flat: Vec<i32> = pos_3d.iter().flat_map(|p| p.iter().copied()).collect();
+    let kvp = [state.kv_pos as i32];
+    hip.upload_async(&state.tokens_dev, &tok_i32)?;
+    hip.upload_async(&state.pos_3d_dev, &pos_flat)?;
+    hip.upload_async(&state.kv_pos_dev, &kvp)?;
+
+    if use_graph {
+        let need_capture = match &state.graph_verify_batch {
+            Some((cap_m, _)) => *cap_m != m,
+            None => true,
+        };
+        if need_capture {
+            hip.sync()?;
+            hip.begin_capture()?;
+            launch_embed_tokens(hip, model, state.tokens_dev.ptr(), state.x.ptr(), m)?;
+            enqueue_trunk_body(hip, model, state, m, m, true, true)?;
+            let exec = hip.end_capture()?;
+            state.graph_verify_batch = Some((m, exec));
+        }
+        hip.launch_graph(&state.graph_verify_batch.as_ref().unwrap().1)?;
+    } else {
+        launch_embed_tokens(hip, model, state.tokens_dev.ptr(), state.x.ptr(), m)?;
+        enqueue_trunk_body(hip, model, state, m, m, true, true)?;
+    }
+
+    state.kv_pos += m;
+
+    let out_slice = state.host_argmax.as_mut_slice::<i32>(m);
+    hip.download_async(out_slice, &state.argmax_dev)?;
+    hip.sync()?;
+    Ok(state
+        .host_argmax
+        .as_slice::<i32>(m)
+        .iter()
+        .map(|&x| x as u32)
+        .collect())
+}
+
+pub fn argmax_logits_gpu(
+    hip: &HipContext,
+    state: &mut BonsaiState,
+    count: usize,
+) -> Result<Vec<u32>, String> {
+    launch_argmax(hip, state.logits.ptr(), state.argmax_dev.ptr(), count)?;
+    let out_slice = state.host_argmax.as_mut_slice::<i32>(count);
+    hip.download_async(out_slice, &state.argmax_dev)?;
+    hip.sync()?;
+    Ok(state
+        .host_argmax
+        .as_slice::<i32>(count)
+        .iter()
+        .map(|&x| x as u32)
+        .collect())
+}
+
+// ============================================================================
+// MTP (blk.64) Forward Pass (supports KV-only prompt catch-up + chained drafting!)
+// ============================================================================
+
+/// Run `blk.64` MTP layer on `m` rows:
+///   - `tok_ids`: if `Some(ids)`, embeds `ids` into `state.mtp_e`. If `None`, assumes `state.mtp_e`
+///     was already populated by caller (e.g. mixed text+visual prompt catch-up!).
+///   - `h_in_ptr`: device pointer to `[m, 5120]` hidden states `h_nextn`
+///   - `pos_3d`: 3D M-RoPE positions for these `m` rows
+///   - `compute_draft_token`: if `false`, runs fast KV-only catch-up (stops right after KV write!).
+///     If `true`, completes attention + FFN + shared_head_norm + LM head + argmax on last row!
+pub fn forward_mtp_step(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    state: &mut BonsaiState,
+    tok_ids: Option<&[u32]>,
+    h_in_ptr: *mut c_void,
+    pos_3d: &[[i32; 3]],
+    compute_draft_token: bool,
+) -> Result<Option<u32>, String> {
+    let mtp = model.mtp.as_ref().ok_or("MTP weights not loaded")?;
+    let m = pos_3d.len();
+    assert!(m >= 1 && m <= state.max_batch);
+    assert!(state.mtp_kv_pos + m <= state.max_ctx);
+
+    let pos_flat: Vec<i32> = pos_3d.iter().flat_map(|p| p.iter().copied()).collect();
+    let kvp = [state.mtp_kv_pos as i32];
+    hip.upload_async(&state.pos_3d_dev, &pos_flat)?;
+    hip.upload_async(&state.mtp_kv_pos_dev, &kvp)?;
+
+    if let Some(ids) = tok_ids {
+        assert_eq!(ids.len(), m);
+        let tok_i32: Vec<i32> = ids.iter().map(|&t| t as i32).collect();
+        hip.upload_async(&state.tokens_dev, &tok_i32)?;
+        launch_embed_tokens(hip, model, state.tokens_dev.ptr(), state.mtp_e.ptr(), m)?;
+    }
+
+    // 1. enorm(e) and hnorm(h)
+    launch_rmsnorm_f32(hip, state.mtp_e.ptr(), mtp.enorm.ptr(), state.mtp_enorm.ptr(), N_EMBD, m)?;
+    launch_rmsnorm_f32(hip, h_in_ptr, mtp.hnorm.ptr(), state.mtp_hnorm.ptr(), N_EMBD, m)?;
+
+    // 2. Concat [enorm, hnorm] -> [m, 10240]
+    {
+        let mut ap = state.mtp_enorm.ptr();
+        let mut bp = state.mtp_hnorm.ptr();
+        let mut op = state.mtp_eh_cat.ptr();
+        let mut mi = m as i32;
+        let mut args = [arg_ptr(&mut ap), arg_ptr(&mut bp), arg_ptr(&mut op), arg_ptr(&mut mi)];
+        hip.launch(
+            hip.kernel("concat_2_5120"),
+            (((N_EMBD + 255) / 256) as u32, m as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+    }
+
+    // 3. eh_proj (Q4_0, 10240 -> 5120) -> state.mtp_x
+    launch_q4_matmul(
+        hip,
+        &mtp.eh_proj,
+        state.mtp_eh_cat.ptr(),
+        ptr::null_mut(),
+        state.mtp_x.ptr(),
+        m,
+    )?;
+
+    // 4. attn_norm -> state.x_norm
+    launch_rmsnorm_f32(hip, state.mtp_x.ptr(), mtp.attn_norm.ptr(), state.x_norm.ptr(), N_EMBD, m)?;
+
+    // 5. QKV (Q4_0, 5120 -> 14336)
+    launch_q4_matmul(
+        hip,
+        &mtp.qkv,
+        state.x_norm.ptr(),
+        ptr::null_mut(),
+        state.qkv_buf.ptr(),
+        m,
+    )?;
+
+    // 6. Q/K norm + IMROPE + KV cache write
+    {
+        let mut qkv_p = state.qkv_buf.ptr();
+        let mut qnw_p = mtp.q_norm.ptr();
+        let mut knw_p = mtp.k_norm.ptr();
+        let mut pos_p = state.pos_3d_dev.ptr();
+        let mut qo_p = state.attn_q.ptr();
+        let mut kc_p = state.mtp_k_cache.ptr();
+        let mut vc_p = state.mtp_v_cache.ptr();
+        let mut kvp_p = state.mtp_kv_pos_dev.ptr();
+        let mut eps = RMS_EPS;
+        let mut args = [
+            arg_ptr(&mut qkv_p),
+            arg_ptr(&mut qnw_p),
+            arg_ptr(&mut knw_p),
+            arg_ptr(&mut pos_p),
+            arg_ptr(&mut qo_p),
+            arg_ptr(&mut kc_p),
+            arg_ptr(&mut vc_p),
+            arg_ptr(&mut kvp_p),
+            arg_ptr(&mut eps),
+        ];
+        hip.launch(
+            hip.kernel("full_attn_qknorm_imrope_kvwrite"),
+            (28, m as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+    }
+
+    state.mtp_kv_pos += m;
+
+    if !compute_draft_token {
+        return Ok(None);
+    }
+
+    // 7. Causal GQA Attention — ONLY need attention + FFN on the LAST row (row m-1) for drafting!
+    //    Wait: previous rows 0..m-2 were catch-up rows whose KV is ALREADY stored in mtp_k_cache/v_cache!
+    //    Computing attention + FFN ONLY on row `last = m - 1` saves (m-1)/m of MTP compute!!
+    let last = m - 1;
+    let last_kvp = [(state.mtp_kv_pos - 1) as i32];
+    hip.upload_async(&state.mtp_kv_pos_dev, &last_kvp)?;
+
+    {
+        let mut q_p = state.attn_q.ptr_at(last * (N_HEAD * HEAD_DIM) * 4);
+        let mut kc_p = state.mtp_k_cache.ptr();
+        let mut vc_p = state.mtp_v_cache.ptr();
+        let mut out_p = state.attn_out.ptr();
+        let mut kvp_p = state.mtp_kv_pos_dev.ptr();
+        let mut mi = 1i32;
+        let mut args = [
+            arg_ptr(&mut q_p),
+            arg_ptr(&mut kc_p),
+            arg_ptr(&mut vc_p),
+            arg_ptr(&mut out_p),
+            arg_ptr(&mut kvp_p),
+            arg_ptr(&mut mi),
+        ];
+        hip.launch(
+            hip.kernel("full_attn_flash"),
+            (24, 1, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+    }
+
+    // 8. Plain AttnGate on last row
+    {
+        let mut ao_p = state.attn_out.ptr();
+        let mut qkv_p = state.qkv_buf.ptr_at(last * 14336 * 4);
+        let mut out_p = state.attn_q.ptr();
+        let mut qkv_stride = 14336i32;
+        let mut args = [
+            arg_ptr(&mut ao_p),
+            arg_ptr(&mut qkv_p),
+            arg_ptr(&mut out_p),
+            arg_ptr(&mut qkv_stride),
+        ];
+        hip.launch(
+            hip.kernel("attn_gate_f32"),
+            (24, 1, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+    }
+
+    // 9. attn_output + residual (1 row!)
+    let mtp_x_last = state.mtp_x.ptr_at(last * N_EMBD * 4);
+    launch_q4_matmul(hip, &mtp.attn_output, state.attn_q.ptr(), mtp_x_last, mtp_x_last, 1)?;
+
+    // 10. post_attn_norm + FFN (1 row!)
+    launch_rmsnorm_f32(hip, mtp_x_last, mtp.post_attn_norm.ptr(), state.x_norm.ptr(), N_EMBD, 1)?;
+    launch_q4_matmul(
+        hip,
+        &mtp.ffn_gate_up,
+        state.x_norm.ptr(),
+        ptr::null_mut(),
+        state.ffn_gate_up.ptr(),
+        1,
+    )?;
+    {
+        let mut gu_p = state.ffn_gate_up.ptr();
+        let mut out_p = state.ffn_mid_f32.ptr();
+        let mut nff = N_FF as i32;
+        let mut args = [arg_ptr(&mut gu_p), arg_ptr(&mut out_p), arg_ptr(&mut nff)];
+        hip.launch(
+            hip.kernel("swiglu_f32"),
+            (((N_FF + 255) / 256) as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+    }
+    launch_q4_matmul(hip, &mtp.ffn_down, state.ffn_mid_f32.ptr(), mtp_x_last, mtp_x_last, 1)?;
+
+    // 11. shared_head_norm + Sign + FWHT -> x_rot_f16 AND save mtp_h_out
+    launch_rmsnorm_fwht_5120(
+        hip,
+        mtp_x_last,
+        mtp.shared_head_norm.ptr(),
+        model.signs_5120.ptr(),
+        state.x_rot_f16.ptr(),
+        state.mtp_h_out.ptr(),
+        1,
+    )?;
+
+    // 12. Shared LM Head (PQ2_0 output.weight) + GPU Argmax
+    launch_pq2_matmul(
+        hip,
+        &model.output,
+        state.x_rot_f16.ptr(),
+        ptr::null_mut(),
+        state.logits.ptr(),
+        1,
+    )?;
+    let ids = argmax_logits_gpu(hip, state, 1)?;
+    Ok(Some(ids[0]))
+}

@@ -1,0 +1,19 @@
+[package]
+name = "bonsai-gfx1101"
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+description = "gfx1101-native Rust LLM & VLM inference engine for Ternary-Bonsai-2.5-27B (PQ2_0 + MTP + BF16 mmproj)"
+
+[dependencies]
+half = "2.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+libloading = "0.8"
+memmap2 = "0.9"
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,861 @@
+mod gguf;
+mod hip;
+mod model;
+mod repack;
+mod sampler;
+mod tokenizer;
+mod vision;
+
+use crate::gguf::GgufFile;
+use crate::hip::{HipContext, arg_ptr};
+use crate::model::{
+    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, argmax_logits_gpu, decode_step_m1,
+    forward_mtp_step, forward_trunk_from_x, launch_embed_tokens, launch_pq2_matmul,
+    register_all_kernels, verify_batch_mtp,
+};
+use crate::repack::pack_pq2_word;
+use crate::sampler::{Sampler, SamplerConfig};
+use crate::tokenizer::Tokenizer;
+use crate::vision::VisionEncoder;
+use half::f16;
+use std::io::{self, Write};
+use std::ptr;
+use std::time::Instant;
+
+static KERNEL_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bonsai_gfx1101.hsaco"));
+
+struct CliArgs {
+    model_path: String,
+    mmproj_path: Option<String>,
+    image_path: Option<String>,
+    prompt: String,
+    system: Option<String>,
+    max_tokens: usize,
+    ctx_len: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    seed: u64,
+    mtp_draft: usize,
+    use_graph: bool,
+    enable_thinking: bool,
+    raw_prompt: bool,
+    self_test: bool,
+    profile: bool,
+    bench: bool,
+    max_pixels: usize,
+}
+
+fn parse_args() -> CliArgs {
+    let mut cfg = CliArgs {
+        model_path: "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf".to_string(),
+        mmproj_path: None,
+        image_path: None,
+        prompt: "Explain why RDNA3 wave32 is well suited for ternary matrix-vector multiplication in 3 concise sentences.".to_string(),
+        system: None,
+        max_tokens: 256,
+        ctx_len: 4096,
+        temperature: 0.0,
+        top_k: 20,
+        top_p: 0.95,
+        min_p: 0.05,
+        seed: 42,
+        mtp_draft: 2,
+        use_graph: true,
+        enable_thinking: false,
+        raw_prompt: false,
+        self_test: false,
+        profile: false,
+        bench: false,
+        max_pixels: 768 * 768,
+    };
+
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-m" | "--model" => {
+                i += 1;
+                cfg.model_path = args[i].clone();
+            }
+            "--mmproj" => {
+                i += 1;
+                cfg.mmproj_path = Some(args[i].clone());
+            }
+            "--image" => {
+                i += 1;
+                cfg.image_path = Some(args[i].clone());
+                if cfg.mmproj_path.is_none() {
+                    cfg.mmproj_path = Some(
+                        "Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf".to_string(),
+                    );
+                }
+            }
+            "-p" | "--prompt" => {
+                i += 1;
+                cfg.prompt = args[i].clone();
+            }
+            "--system" => {
+                i += 1;
+                cfg.system = Some(args[i].clone());
+            }
+            "-n" | "--max-tokens" => {
+                i += 1;
+                cfg.max_tokens = args[i].parse().expect("invalid --max-tokens");
+            }
+            "-c" | "--ctx-len" => {
+                i += 1;
+                cfg.ctx_len = args[i].parse().expect("invalid --ctx-len");
+            }
+            "--temp" => {
+                i += 1;
+                cfg.temperature = args[i].parse().expect("invalid --temp");
+            }
+            "--top-k" => {
+                i += 1;
+                cfg.top_k = args[i].parse().expect("invalid --top-k");
+            }
+            "--top-p" => {
+                i += 1;
+                cfg.top_p = args[i].parse().expect("invalid --top-p");
+            }
+            "--min-p" => {
+                i += 1;
+                cfg.min_p = args[i].parse().expect("invalid --min-p");
+            }
+            "--seed" => {
+                i += 1;
+                cfg.seed = args[i].parse().expect("invalid --seed");
+            }
+            "--mtp" | "--mtp-draft" => {
+                i += 1;
+                cfg.mtp_draft = args[i]
+                    .parse::<usize>()
+                    .expect("invalid --mtp-draft")
+                    .min(MAX_MTP_DRAFT);
+            }
+            "--no-mtp" => {
+                cfg.mtp_draft = 0;
+            }
+            "--no-graph" => {
+                cfg.use_graph = false;
+            }
+            "--think" => {
+                cfg.enable_thinking = true;
+            }
+            "--raw" => {
+                cfg.raw_prompt = true;
+            }
+            "--self-test" => {
+                cfg.self_test = true;
+            }
+            "--profile" => {
+                cfg.profile = true;
+            }
+            "--bench" => {
+                cfg.bench = true;
+            }
+            "--max-pixels" => {
+                i += 1;
+                cfg.max_pixels = args[i].parse().expect("invalid --max-pixels");
+            }
+            "-h" | "--help" => {
+                println!(
+                    "bonsai-gfx1101 — gfx1101-native Rust engine for Ternary-Bonsai-2.5-27B (PQ2_0 + MTP + mmproj BF16)\n\
+                     Options:\n\
+                     \t-m, --model <path>       PQ2_0 GGUF path\n\
+                     \t--mmproj <path>          mmproj BF16 GGUF path\n\
+                     \t--image <path>           Input image (enables vision encoder)\n\
+                     \t-p, --prompt <text>      User prompt\n\
+                     \t--system <text>          System prompt\n\
+                     \t-n, --max-tokens <N>     Tokens to generate (default: 256)\n\
+                     \t-c, --ctx-len <N>        KV cache capacity (default: 4096)\n\
+                     \t--temp <F>               Temperature (0 = greedy, default: 0.0)\n\
+                     \t--mtp <K>                MTP speculative draft steps 0..4 (default: 3)\n\
+                     \t--no-mtp                 Disable MTP speculative decoding\n\
+                     \t--no-graph               Disable HIP Graph capture/replay\n\
+                     \t--think                  Enable <think> reasoning block\n\
+                     \t--raw                    Send prompt verbatim without chat template\n\
+                     \t--self-test              Run GPU kernel math verification tests\n\
+                     \t--profile                Microbenchmark PQ2_0/BF16 kernels on gfx1101\n\
+                     \t--bench                  Print detailed prefill/decode/MTP timings"
+                );
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("Unknown argument: {other}");
+                std::process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    cfg
+}
+
+fn run_self_test(hip: &HipContext) -> Result<(), String> {
+    println!("[self-test] Verifying gfx1101 kernels against CPU reference...");
+    let k = 256usize;
+    let n = 80usize; // > 64 to test multi-tile 64x64 WMMA boundary!
+    let m = 72usize; // > 64 to test multi-tile 64x64 WMMA boundary!
+    let nb = k / 128;
+
+    let mut w_f32 = vec![0.0f32; n * k];
+    let mut qs_packed = vec![0u32; n * (k / 16)];
+    let mut sc_f16 = vec![0u16; n * nb];
+
+    let mut seed: u64 = 1234567;
+    let mut next_u32 = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as u32
+    };
+
+    for row in 0..n {
+        let tile = row / 16;
+        let r16 = row % 16;
+        for b in 0..nb {
+            let d = 0.05 + (next_u32() % 100) as f32 * 0.002;
+            let dh = f16::from_f32(d);
+            let d_exact = dh.to_f32();
+            sc_f16[(tile * nb + b) * 16 + r16] = dh.to_bits();
+            for u in 0..8 {
+                let mut raw_w = 0u32;
+                for j in 0..16 {
+                    let q = next_u32() % 3;
+                    raw_w |= q << (j * 2);
+                    w_f32[row * k + b * 128 + u * 16 + j] = (q as i32 - 1) as f32 * d_exact;
+                }
+                let half = u / 4;
+                let sub = u % 4;
+                qs_packed[((tile * nb + b) * 2 + half) * 64 + r16 * 4 + sub] = pack_pq2_word(raw_w);
+            }
+        }
+    }
+
+    let mut x_f32 = vec![0.0f32; m * k];
+    let mut x_f16 = vec![0u16; m * k];
+    for i in 0..m * k {
+        let v = ((next_u32() % 2000) as f32 - 1000.0) * 0.003;
+        let vh = f16::from_f32(v);
+        x_f16[i] = vh.to_bits();
+        x_f32[i] = vh.to_f32();
+    }
+
+    let mut c_ref = vec![0.0f32; m * n];
+    for mi in 0..m {
+        for ni in 0..n {
+            let mut s = 0.0f32;
+            for ki in 0..k {
+                s += x_f32[mi * k + ki] * w_f32[ni * k + ki];
+            }
+            c_ref[mi * n + ni] = s;
+        }
+    }
+
+    let qs_dev = hip.alloc(qs_packed.len() * 4)?;
+    let sc_dev = hip.alloc(sc_f16.len() * 2)?;
+    let x_dev = hip.alloc(x_f16.len() * 2)?;
+    let out_dev = hip.alloc(m * n * 4)?;
+    hip.upload(&qs_dev, &qs_packed)?;
+    hip.upload(&sc_dev, &sc_f16)?;
+    hip.upload(&x_dev, &x_f16)?;
+
+    let w_mat = crate::repack::Pq2GpuMatrix {
+        qs: qs_dev,
+        scales: sc_dev,
+        k,
+        n,
+    };
+
+    for test_m in [1usize, 2, 3, 4, 5, m] {
+        launch_pq2_matmul(hip, &w_mat, x_dev.ptr(), ptr::null_mut(), out_dev.ptr(), test_m)?;
+        let mut out_gpu = vec![0.0f32; test_m * n];
+        hip.download(&mut out_gpu, &out_dev)?;
+        let err = out_gpu
+            .iter()
+            .zip(c_ref[..test_m * n].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("  pq2_0_matmul(M={test_m:2}) max_abs_err = {err:.2e}");
+        assert!(err < 1e-4, "pq2_0_matmul(M={test_m}) failed: err={err}");
+    }
+
+    // Test BF16 64x64 WMMA with K=80 (non-multiple of 32, multiple of 16 -> tests k_rem=16 tail!)
+    let bf16_k = 80usize;
+    let bf16_n = 72usize;
+    let bf16_m = 68usize;
+    let mut bw_u16 = vec![0u16; bf16_n * bf16_k];
+    let mut bx_f32 = vec![0.0f32; bf16_m * bf16_k];
+    let mut b_bias = vec![0.0f32; bf16_n];
+    for i in 0..bw_u16.len() {
+        let f = ((next_u32() % 1000) as f32 - 500.0) * 0.004;
+        bw_u16[i] = (f.to_bits() >> 16) as u16;
+    }
+    for i in 0..bx_f32.len() {
+        let f = ((next_u32() % 1000) as f32 - 500.0) * 0.004;
+        bx_f32[i] = f32::from_bits(f.to_bits() & 0xFFFF_0000);
+    }
+    for i in 0..bf16_n {
+        b_bias[i] = ((next_u32() % 200) as f32 - 100.0) * 0.01;
+    }
+    let mut bc_ref = vec![0.0f32; bf16_m * bf16_n];
+    for mi in 0..bf16_m {
+        for ni in 0..bf16_n {
+            let mut s = b_bias[ni];
+            for ki in 0..bf16_k {
+                let wf = f32::from_bits((bw_u16[ni * bf16_k + ki] as u32) << 16);
+                s += bx_f32[mi * bf16_k + ki] * wf;
+            }
+            bc_ref[mi * bf16_n + ni] = s;
+        }
+    }
+    let bw_dev = hip.alloc(bw_u16.len() * 2)?;
+    let bx_dev = hip.alloc(bx_f32.len() * 4)?;
+    let bb_dev = hip.alloc(b_bias.len() * 4)?;
+    let bo_dev = hip.alloc(bf16_m * bf16_n * 4)?;
+    hip.upload(&bw_dev, &bw_u16)?;
+    hip.upload(&bx_dev, &bx_f32)?;
+    hip.upload(&bb_dev, &b_bias)?;
+    {
+        let mut wp = bw_dev.ptr();
+        let mut xp = bx_dev.ptr();
+        let mut bp = bb_dev.ptr();
+        let mut rp: *mut std::ffi::c_void = ptr::null_mut();
+        let mut op = bo_dev.ptr();
+        let mut ki = bf16_k as i32;
+        let mut ni = bf16_n as i32;
+        let mut mi = bf16_m as i32;
+        let mut gi = 0i32;
+        let mut args = [
+            arg_ptr(&mut wp),
+            arg_ptr(&mut xp),
+            arg_ptr(&mut bp),
+            arg_ptr(&mut rp),
+            arg_ptr(&mut op),
+            arg_ptr(&mut ki),
+            arg_ptr(&mut ni),
+            arg_ptr(&mut mi),
+            arg_ptr(&mut gi),
+        ];
+        hip.launch(
+            hip.kernel("bf16_gemm_wmma"),
+            (((bf16_n + 63) / 64) as u32, ((bf16_m + 63) / 64) as u32, 1),
+            (128, 1, 1),
+            0,
+            &mut args,
+        )?;
+    }
+    let mut bo_gpu = vec![0.0f32; bf16_m * bf16_n];
+    hip.download(&mut bo_gpu, &bo_dev)?;
+    let err_bf16 = bo_gpu
+        .iter()
+        .zip(bc_ref.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!("  bf16_gemm_wmma(64x64, K=80) max_abs_err = {err_bf16:.2e}");
+    assert!(err_bf16 < 1e-4, "bf16_gemm_wmma failed: err={err_bf16}");
+
+    println!("[self-test] ALL gfx1101 KERNEL CHECKS PASSED!");
+    Ok(())
+}
+
+fn run_profile(hip: &HipContext) -> Result<(), String> {
+    println!("[profile] Microbenchmarking gfx1101 kernels on real Bonsai-27B shapes...");
+    let shapes = [
+        ("ffn_gate_up (5120->34816)", 5120usize, 34816usize),
+        ("ffn_down    (17408->5120)", 17408, 5120),
+        ("gdn_qkv_z   (5120->16384)", 5120, 16384),
+        ("lm_head     (5120->248320)", 5120, 248320),
+    ];
+    for (name, k, n) in shapes {
+        let w_bytes = n * (k / 16) * 4 + n * (k / 128) * 2;
+        let qs = hip.alloc_zeroed(n * (k / 16) * 4)?;
+        let sc = hip.alloc_zeroed(n * (k / 128) * 2)?;
+        let w = crate::repack::Pq2GpuMatrix { qs, scales: sc, k, n };
+        let x = hip.alloc_zeroed(128 * k * 2)?;
+        let out = hip.alloc_zeroed(128 * n * 4)?;
+
+        for m in [1usize, 4, 128] {
+            // Warmup
+            for _ in 0..5 {
+                launch_pq2_matmul(hip, &w, x.ptr(), ptr::null_mut(), out.ptr(), m)?;
+            }
+            hip.sync()?;
+            let iters = if m == 128 { 30 } else { 80 };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                launch_pq2_matmul(hip, &w, x.ptr(), ptr::null_mut(), out.ptr(), m)?;
+            }
+            hip.sync()?;
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let gbps = (w_bytes as f64) / (us * 1e3);
+            let tflops = (2.0 * m as f64 * k as f64 * n as f64) / (us * 1e6);
+            println!("  {name:28} M={m:3}: {us:7.1} us | {gbps:6.1} GB/s | {tflops:5.2} TFLOPS");
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    let args = parse_args();
+
+    let t0 = Instant::now();
+    let mut hip = HipContext::new(0, KERNEL_HSACO)?;
+    register_all_kernels(&mut hip)?;
+    let (free_b, total_b) = hip.mem_info()?;
+    eprintln!(
+        "[gfx1101] Initialized ROCm HIP ({:.2} GB free / {:.2} GB total VRAM)",
+        free_b as f64 / 1e9,
+        total_b as f64 / 1e9
+    );
+
+    if args.self_test {
+        run_self_test(&hip)?;
+        return Ok(());
+    }
+    if args.profile {
+        run_profile(&hip)?;
+        return Ok(());
+    }
+
+    // 1. Load LLM GGUF
+    eprintln!("[load] Opening {}...", args.model_path);
+    let gguf = GgufFile::open(&args.model_path)?;
+    let tok = Tokenizer::from_gguf(&gguf)?;
+    let use_mtp = args.mtp_draft > 0;
+    let model = BonsaiModel::load(&hip, &gguf, use_mtp)?;
+    let load_sec = t0.elapsed().as_secs_f64();
+    let (free_after, _) = hip.mem_info()?;
+    eprintln!(
+        "[load] Repacked & uploaded 27B PQ2_0{} in {:.2}s (VRAM used: {:.2} GB, free: {:.2} GB)",
+        if model.mtp.is_some() { " + MTP(blk.64)" } else { "" },
+        load_sec,
+        (free_b.saturating_sub(free_after)) as f64 / 1e9,
+        free_after as f64 / 1e9
+    );
+
+    // 2. Optional Vision Encoder (mmproj-BF16)
+    let encoded_img = if let Some(ref img_path) = args.image_path {
+        let mm_path = args.mmproj_path.as_ref().expect("--mmproj required with --image");
+        let tv_load = Instant::now();
+        let vit = VisionEncoder::load(&hip, mm_path)?;
+        let load_ms = tv_load.elapsed().as_secs_f64() * 1000.0;
+        let tv_enc = Instant::now();
+        let enc = vit.encode_image(&hip, img_path, args.max_pixels)?;
+        let enc_ms = tv_enc.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[vision] {} -> {} visual tokens ({}x{} grid) | load {:.1} ms, encode {:.1} ms",
+            img_path, enc.n_vis_tokens, enc.grid_w, enc.grid_h, load_ms, enc_ms
+        );
+        Some(enc)
+    } else {
+        None
+    };
+
+    // 3. Format & tokenize prompt
+    let prompt_text = if args.raw_prompt {
+        args.prompt.clone()
+    } else {
+        tok.format_chat_prompt(
+            args.system.as_deref(),
+            &args.prompt,
+            encoded_img.is_some(),
+            args.enable_thinking,
+        )
+    };
+    let prompt_tokens = tok.encode(&prompt_text, true);
+
+    let mut prefill_positions: Vec<[i32; 3]> = Vec::new();
+    let mut prefill_tokens: Vec<Option<u32>> = Vec::new();
+    let mut prefill_vis_idx: Vec<usize> = Vec::new();
+    let mut cur_mrope_pos: i32 = 0;
+    let mut img_injected = false;
+
+    for &tid in &prompt_tokens {
+        if tid == tok.image_pad_id && encoded_img.is_some() && !img_injected {
+            let img = encoded_img.as_ref().unwrap();
+            let mut vidx = 0usize;
+            for ty in 0..img.grid_h {
+                for tx in 0..img.grid_w {
+                    prefill_tokens.push(None);
+                    prefill_vis_idx.push(vidx);
+                    prefill_positions.push([
+                        cur_mrope_pos,
+                        cur_mrope_pos + ty as i32,
+                        cur_mrope_pos + tx as i32,
+                    ]);
+                    vidx += 1;
+                }
+            }
+            cur_mrope_pos += img.grid_h.max(img.grid_w) as i32;
+            img_injected = true;
+        } else {
+            prefill_tokens.push(Some(tid));
+            prefill_vis_idx.push(0);
+            prefill_positions.push([cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]);
+            cur_mrope_pos += 1;
+        }
+    }
+
+    let n_prefill = prefill_tokens.len();
+    let max_batch = 128usize.min(n_prefill.max(MAX_MTP_DRAFT + 1));
+    let active_mtp = if model.mtp.is_some() && args.mtp_draft > 0 && args.temperature <= 1e-6 {
+        args.mtp_draft
+    } else {
+        0
+    };
+    let mut state = BonsaiState::new(&hip, args.ctx_len, max_batch, active_mtp > 0)?;
+    let mut sampler = Sampler::new(SamplerConfig {
+        temperature: args.temperature,
+        top_k: args.top_k,
+        top_p: args.top_p,
+        min_p: args.min_p,
+        seed: args.seed,
+    });
+
+    // Helper: populate a [count, 5120] GPU embedding buffer from prefill slice [range_start .. range_end)
+    let fill_prefill_embd = |dst_ptr: *mut std::ffi::c_void,
+                             tokens_dev: &crate::hip::DeviceBuf,
+                             range_start: usize,
+                             range_end: usize|
+     -> Result<(), String> {
+        let count = range_end - range_start;
+        let has_vis = prefill_tokens[range_start..range_end].iter().any(|t| t.is_none());
+        if !has_vis {
+            let toks_i32: Vec<i32> = prefill_tokens[range_start..range_end]
+                .iter()
+                .map(|t| t.unwrap() as i32)
+                .collect();
+            hip.upload_async(tokens_dev, &toks_i32)?;
+            launch_embed_tokens(&hip, &model, tokens_dev.ptr(), dst_ptr, count)?;
+        } else {
+            let img = encoded_img.as_ref().unwrap();
+            let mut idx = 0usize;
+            while idx < count {
+                if prefill_tokens[range_start + idx].is_some() {
+                    let run_start = idx;
+                    let mut run_toks = Vec::new();
+                    while idx < count {
+                        if let Some(t) = prefill_tokens[range_start + idx] {
+                            run_toks.push(t as i32);
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    hip.upload_async(tokens_dev, &run_toks)?;
+                    launch_embed_tokens(
+                        &hip,
+                        &model,
+                        tokens_dev.ptr(),
+                        unsafe { (dst_ptr as *mut u8).add(run_start * N_EMBD * 4) as *mut _ },
+                        run_toks.len(),
+                    )?;
+                } else {
+                    let run_start = idx;
+                    let vis_start = prefill_vis_idx[range_start + idx];
+                    while idx < count && prefill_tokens[range_start + idx].is_none() {
+                        idx += 1;
+                    }
+                    let n_vis = idx - run_start;
+                    hip.copy_d2d(
+                        unsafe { (dst_ptr as *mut u8).add(run_start * N_EMBD * 4) as *mut _ },
+                        img.embd_gpu.ptr_at(vis_start * N_EMBD * 4),
+                        n_vis * N_EMBD * 4,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // 4. Prefill (chunked up to max_batch) + MTP KV-only prompt catch-up!
+    let tp = Instant::now();
+    let mut start = 0usize;
+    let mut last_chunk_len = 0usize;
+    while start < n_prefill {
+        let end = (start + max_batch).min(n_prefill);
+        let chunk_m = end - start;
+        let is_last_chunk = end == n_prefill;
+        last_chunk_len = chunk_m;
+
+        let pos_flat: Vec<i32> = prefill_positions[start..end]
+            .iter()
+            .flat_map(|p| p.iter().copied())
+            .collect();
+        hip.upload_async(&state.pos_3d_dev, &pos_flat)?;
+        fill_prefill_embd(state.x.ptr(), &state.tokens_dev, start, end)?;
+
+        let logits_cnt = if is_last_chunk { 1 } else { 0 };
+        forward_trunk_from_x(&hip, &model, &mut state, chunk_m, logits_cnt, false)?;
+
+        // MTP KV-only prompt catch-up:
+        // Qwen3.5 MTP pairs (h_p, x_{p+1}) at MTP RoPE position p+1 (= prefill_positions[i+1])!
+        if active_mtp > 0 {
+            let catchup_end = if is_last_chunk { end - 1 } else { end };
+            if catchup_end > start {
+                // Embed tokens [start+1 .. catchup_end+1) into state.mtp_e
+                fill_prefill_embd(state.mtp_e.ptr(), &state.tokens_dev, start + 1, catchup_end + 1)?;
+                let h_ptr = state.h_nextn.ptr();
+                forward_mtp_step(
+                    &hip,
+                    &model,
+                    &mut state,
+                    None, // already placed in state.mtp_e!
+                    h_ptr,
+                    &prefill_positions[start + 1..catchup_end + 1],
+                    false, // KV-only catch-up!
+                )?;
+            }
+        }
+
+        start = end;
+    }
+
+    // Sample first generated token
+    let mut next_tok = if args.temperature <= 1e-6 {
+        argmax_logits_gpu(&hip, &mut state, 1)?[0]
+    } else {
+        hip.download(&mut state.host_logits, &state.logits)?;
+        sampler.sample(&state.host_logits)
+    };
+    let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[prefill] {} tokens in {:.1} ms ({:.1} tok/s)",
+        n_prefill,
+        prefill_ms,
+        n_prefill as f64 / (prefill_ms / 1000.0)
+    );
+
+    // Save the last prefill hidden state h_nextn[last_chunk_len-1] as MTP anchor[0]!
+    if active_mtp > 0 {
+        hip.copy_d2d(
+            state.mtp_h_saved.ptr(),
+            state.h_nextn.ptr_at((last_chunk_len - 1) * N_EMBD * 4),
+            N_EMBD * 4,
+        )?;
+    }
+
+    let stdout = io::stdout();
+    let mut out_lock = stdout.lock();
+    let mut generated_tokens: usize = 0;
+    let mut emit_token = |tid: u32, gen_cnt: &mut usize| -> bool {
+        if tok.is_stop_token(tid) {
+            return false;
+        }
+        let bytes = tok.decode_token_bytes(tid);
+        let _ = out_lock.write_all(&bytes);
+        let _ = out_lock.flush();
+        *gen_cnt += 1;
+        true
+    };
+
+    if !emit_token(next_tok, &mut generated_tokens) {
+        println!();
+        return Ok(());
+    }
+
+    // 5. Autoregressive Decode Loop (HIP-Graph Single-Token OR MTP Speculative Decoding!)
+    let td = Instant::now();
+    let mut mtp_drafted: usize = 0;
+    let mut mtp_accepted: usize = 0;
+    let mut mtp_verify_calls: usize = 0;
+
+    // Pending MTP catch-up tokens + anchor:
+    // Qwen3.5 MTP pairs (h_p, x_{p+1}) at MTP RoPE position p+1!
+    // Initially: pending_mtp_toks = [next_tok], pending_mtp_pos = [cur_mrope_pos], mtp_h_saved[0] = h_{L-1}
+    let mut pending_mtp_toks: Vec<u32> = vec![next_tok];
+    let mut pending_mtp_pos: Vec<[i32; 3]> = vec![[cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]];
+
+    while generated_tokens < args.max_tokens && state.kv_pos + active_mtp + 1 < args.ctx_len {
+        if active_mtp == 0 {
+            let greedy = args.temperature <= 1e-6;
+            let pos = [cur_mrope_pos, cur_mrope_pos, cur_mrope_pos];
+            let maybe_id =
+                decode_step_m1(&hip, &model, &mut state, next_tok, pos, greedy, args.use_graph)?;
+            cur_mrope_pos += 1;
+
+            next_tok = if let Some(id) = maybe_id {
+                id
+            } else {
+                hip.download(&mut state.host_logits, &state.logits)?;
+                sampler.sample(&state.host_logits)
+            };
+
+            if !emit_token(next_tok, &mut generated_tokens) {
+                break;
+            }
+        } else {
+            // Step A: MTP drafting!
+            //   First call feeds all pending committed trunk rows (accepted drafts + anchor) in ONE batch
+            //   to keep MTP KV cache 100% synced with TRUE trunk hidden states, and produces draft d_0!
+            let mtp_kv_base = state.mtp_kv_pos;
+            let n_lead = pending_mtp_toks.len();
+            let mut drafts: Vec<u32> = Vec::with_capacity(active_mtp);
+
+            let h_saved_ptr = state.mtp_h_saved.ptr();
+            let d0 = forward_mtp_step(
+                &hip,
+                &model,
+                &mut state,
+                Some(&pending_mtp_toks),
+                h_saved_ptr,
+                &pending_mtp_pos,
+                true,
+            )?
+            .unwrap();
+            drafts.push(d0);
+
+            // Chain remaining draft steps 1 .. active_mtp-1
+            let mut last_draft = d0;
+            let mut chain_pos = pending_mtp_pos.last().unwrap()[0] + 1;
+            for _s in 1..active_mtp {
+                if tok.is_stop_token(last_draft) {
+                    break;
+                }
+                let h_out_ptr = state.mtp_h_out.ptr();
+                let d_next = forward_mtp_step(
+                    &hip,
+                    &model,
+                    &mut state,
+                    Some(&[last_draft]),
+                    h_out_ptr,
+                    &[[chain_pos, chain_pos, chain_pos]],
+                    true,
+                )?
+                .unwrap();
+                drafts.push(d_next);
+                last_draft = d_next;
+                chain_pos += 1;
+            }
+
+            let k_draft = drafts.len();
+            mtp_drafted += k_draft;
+            mtp_verify_calls += 1;
+
+            // Step B: Verify [next_tok, d_0, ..., d_{k-1}] in ONE HIP-Graph trunk pass!
+            let mut verify_toks = Vec::with_capacity(1 + k_draft);
+            let mut verify_pos = Vec::with_capacity(1 + k_draft);
+            verify_toks.push(next_tok);
+            verify_pos.push([cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]);
+            for (j, &dt) in drafts.iter().enumerate() {
+                verify_toks.push(dt);
+                let p = cur_mrope_pos + 1 + j as i32;
+                verify_pos.push([p, p, p]);
+            }
+
+            let kv_before = state.kv_pos;
+            let target_ids = verify_batch_mtp(
+                &hip,
+                &model,
+                &mut state,
+                &verify_toks,
+                &verify_pos,
+                args.use_graph,
+            )?;
+
+            // Step C: Accept longest matching prefix + 1 bonus/correction token!
+            let mut n_acc = 0usize;
+            for j in 0..k_draft {
+                if target_ids[j] == drafts[j] {
+                    n_acc += 1;
+                } else {
+                    break;
+                }
+            }
+            mtp_accepted += n_acc;
+
+            // Rollback trunk KV & GDN state if not all drafts accepted
+            if n_acc < k_draft {
+                state.kv_pos = kv_before + 1 + n_acc;
+                state.rollback_gdn_to_slot(&hip, n_acc)?;
+            }
+
+            // Rewind MTP KV cache back to right after the lead batch (which used TRUE trunk h_nextn!).
+            // The chain rows after it used MTP's own h_out, so we will overwrite them on the next
+            // iteration with the TRUE trunk h_nextn[0..=n_acc] we just computed!
+            state.mtp_kv_pos = mtp_kv_base + n_lead;
+
+            let bonus_tok = target_ids[n_acc];
+
+            // Prepare next iteration's MTP lead batch:
+            //   (d_0, h_0) at pos cur_mrope_pos+1, ..., (d_{n_acc-1}, h_{n_acc-1}) at cur_mrope_pos+n_acc,
+            //   (bonus_tok, h_{n_acc}) at cur_mrope_pos+1+n_acc!
+            pending_mtp_toks.clear();
+            pending_mtp_pos.clear();
+            for j in 0..n_acc {
+                pending_mtp_toks.push(drafts[j]);
+                let p = cur_mrope_pos + 1 + j as i32;
+                pending_mtp_pos.push([p, p, p]);
+            }
+            pending_mtp_toks.push(bonus_tok);
+            let p_last = cur_mrope_pos + 1 + n_acc as i32;
+            pending_mtp_pos.push([p_last, p_last, p_last]);
+
+            // Copy trunk's true h_nextn[0 ..= n_acc] into mtp_h_saved!
+            hip.copy_d2d(
+                state.mtp_h_saved.ptr(),
+                state.h_nextn.ptr(),
+                (n_acc + 1) * N_EMBD * 4,
+            )?;
+
+            // Emit accepted drafts + bonus token
+            let mut stopped = false;
+            for j in 0..n_acc {
+                if generated_tokens >= args.max_tokens
+                    || !emit_token(drafts[j], &mut generated_tokens)
+                {
+                    stopped = true;
+                    break;
+                }
+            }
+            if !stopped && generated_tokens < args.max_tokens {
+                if !emit_token(bonus_tok, &mut generated_tokens) {
+                    stopped = true;
+                }
+            }
+            if stopped {
+                break;
+            }
+
+            cur_mrope_pos += (1 + n_acc) as i32;
+            next_tok = bonus_tok;
+        }
+    }
+
+    let decode_sec = td.elapsed().as_secs_f64();
+    let decode_toks = generated_tokens.saturating_sub(1);
+    let _ = writeln!(out_lock);
+    drop(out_lock);
+
+    eprintln!(
+        "[decode] {} tokens in {:.2}s ({:.2} tok/s){}",
+        decode_toks,
+        decode_sec,
+        if decode_sec > 0.0 {
+            decode_toks as f64 / decode_sec
+        } else {
+            0.0
+        },
+        if args.use_graph { " [HIP Graph]" } else { "" }
+    );
+    if active_mtp > 0 && mtp_drafted > 0 {
+        eprintln!(
+            "[mtp]    draft_k={}, accepted={}/{} ({:.1}%), avg_tokens/verify={:.2}",
+            active_mtp,
+            mtp_accepted,
+            mtp_drafted,
+            100.0 * mtp_accepted as f64 / mtp_drafted as f64,
+            (mtp_verify_calls + mtp_accepted) as f64 / mtp_verify_calls.max(1) as f64
+        );
+    }
+    if args.bench {
+        let total_sec = tp.elapsed().as_secs_f64();
+        eprintln!(
+            "[bench]  total_gen_tokens={}, end_to_end={:.2}s",
+            generated_tokens, total_sec
+        );
+    }
+
+    Ok(())
+}
