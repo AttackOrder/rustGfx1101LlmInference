@@ -115,6 +115,20 @@ pub fn run_server(
             free as f64 / 1e9
         );
     }
+    if cfg.use_graph && (enable_mtp_alloc || cfg.lookup_draft > 0) {
+        let tw = Instant::now();
+        let n_graphs = state.prewarm_graphs(
+            &hip,
+            &model,
+            if enable_mtp_alloc { cfg.mtp_draft } else { 0 },
+            if enable_mtp_alloc { 0 } else { cfg.lookup_draft },
+        )?;
+        eprintln!(
+            "[graph] Pre-warmed {} HIP Graphs in {:.0} ms (zero cold-capture stalls on first turn)",
+            n_graphs,
+            tw.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     let mut cache = PrefixCache::empty();
     let mut short_slot: Option<(BonsaiState, PrefixCache)> = None;
     let mut req_counter: u64 = 1;
@@ -1772,10 +1786,10 @@ where
 
                     if n_commit < k_draft {
                         state.kv_pos = kv_before + 1 + n_commit;
-                        state
-                            .rollback_gdn_to_slot(hip, n_commit)
-                            .map_err(|e| (500, e))?;
                     }
+                    state
+                        .finish_verify_gdn(hip, model, k_draft, n_commit, cfg.use_graph)
+                        .map_err(|e| (500, e))?;
 
                     if encoded_img.is_none() {
                         cache.tokens.push(next_tok);
@@ -1851,26 +1865,46 @@ where
                         use_gpu_topk,
                     )
                     .map_err(|e| (500, e))?;
+                    let mut cum_p = 1.0f32;
                     let d0 = if greedy {
                         d0_opt.unwrap()
                     } else if use_gpu_topk {
                         let (vals, ids) = state.topk_row(0);
                         let (d, qp) = sampler.sample_with_probs_from_topk(vals, ids);
+                        let p0 = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
+                        cum_p *= p0;
                         draft_probs.push(qp);
                         d
                     } else {
                         hip.download(&mut state.host_logits, &state.logits)
                             .map_err(|e| (500, e))?;
                         let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                        let p0 = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
+                        cum_p *= p0;
                         draft_probs.push(qp);
                         d
                     };
                     drafts.push(d0);
 
+                    // Confidence-gated MTP extension at temp > 0:
+                    //   - Always draft at least `active_mtp` tokens (no early-exit starving t/v).
+                    //   - Extend active_mtp==3 -> 4 (M=5) ONLY when cumulative draft prob >= 0.65
+                    //     (high-confidence tool calls, JSON, dates, code -> up to 5 tokens/verify!).
+                    let max_chain = if !greedy
+                        && active_mtp == 3
+                        && state.kv_pos + MAX_MTP_DRAFT + 1 < state.max_ctx
+                    {
+                        MAX_MTP_DRAFT
+                    } else {
+                        active_mtp
+                    };
                     let mut last_draft = d0;
                     let mut chain_pos = pending_mtp_pos.last().unwrap()[0] + 1;
-                    for _s in 1..active_mtp {
+                    for s in 1..max_chain {
                         if tok.is_stop_token(last_draft) {
+                            break;
+                        }
+                        if !greedy && s >= active_mtp && cum_p < 0.65 {
                             break;
                         }
                         let h_out_ptr = state.mtp_h_out.ptr();
@@ -1890,12 +1924,16 @@ where
                         } else if use_gpu_topk {
                             let (vals, ids) = state.topk_row(0);
                             let (d, qp) = sampler.sample_with_probs_from_topk(vals, ids);
+                            let ps = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
+                            cum_p *= ps;
                             draft_probs.push(qp);
                             d
                         } else {
                             hip.download(&mut state.host_logits, &state.logits)
                                 .map_err(|e| (500, e))?;
                             let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                            let ps = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
+                            cum_p *= ps;
                             draft_probs.push(qp);
                             d
                         };
@@ -2028,10 +2066,10 @@ where
 
                 if n_commit < k_draft {
                     state.kv_pos = kv_before + 1 + n_commit;
-                    state
-                        .rollback_gdn_to_slot(hip, n_commit)
-                        .map_err(|e| (500, e))?;
                 }
+                state
+                    .finish_verify_gdn(hip, model, k_draft, n_commit, cfg.use_graph)
+                    .map_err(|e| (500, e))?;
                 state.mtp_kv_pos = mtp_kv_base + n_lead;
 
                 // Record committed trunk tokens & saved MTP hidden states (only actually emitted

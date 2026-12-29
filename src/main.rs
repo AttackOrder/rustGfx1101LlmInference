@@ -352,6 +352,32 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
         println!("  pq2_0_matmul(M={test_m:2}) max_abs_err = {err:.2e}");
         assert!(err < 1e-4, "pq2_0_matmul(M={test_m}) failed: err={err}");
     }
+    let part_dev = hip.alloc_zeroed(3 * 5 * n * 4)?;
+    for test_m in [4usize, 5] {
+        let mut qs_p = w_mat.qs.ptr();
+        let mut sc_p = w_mat.scales.ptr();
+        let mut x_p = x_dev.ptr();
+        let mut part_p = part_dev.ptr();
+        let mut res_p: *mut std::ffi::c_void = ptr::null_mut();
+        let mut out_p = out_dev.ptr();
+        let mut ki = k as i32;
+        let mut ni = n as i32;
+        let mut mi = test_m as i32;
+        let kname = if test_m == 4 { "pq2_0_gemv_sk3_m4" } else { "pq2_0_gemv_sk3_m5" };
+        let mut a1 = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut part_p), arg_ptr(&mut ki), arg_ptr(&mut ni)];
+        hip.launch(hip.kernel(kname), (((n + 31) / 32) as u32, 3, 1), (128, 1, 1), 0, &mut a1)?;
+        let mut a2 = [arg_ptr(&mut part_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+        hip.launch(hip.kernel("pq2_0_gemv_sk3_reduce"), (((n + 255) / 256) as u32, test_m as u32, 1), (256, 1, 1), 0, &mut a2)?;
+        let mut out_gpu = vec![0.0f32; test_m * n];
+        hip.download(&mut out_gpu, &out_dev)?;
+        let err = out_gpu
+            .iter()
+            .zip(c_ref[..test_m * n].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("  pq2_0_sk3(M={test_m:2})    max_abs_err = {err:.2e}");
+        assert!(err < 1e-4, "pq2_0_sk3(M={test_m}) failed: err={err}");
+    }
 
     // Test BF16 64x64 WMMA with K=80 (non-multiple of 32, multiple of 16 -> tests k_rem=16 tail!)
     let bf16_k = 80usize;
@@ -506,18 +532,18 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
         ("lm_head     (5120->248320)", 5120, 248320, 1),
     ];
     let mut gemv_ms_total = [0.0f64; 4]; // M=1, M=4, M=5, M=480
-    // Warm up GPU P-state clocks so the first shape isn't measured on idle clocks
+    // Warm up GPU P-state clocks (both MCLK and SCLK) so the first shape isn't measured on idle clocks
     {
         let w_warm = crate::repack::Pq2GpuMatrix {
-            qs: hip.alloc_zeroed(248320 * (5120 / 16) * 4)?,
-            scales: hip.alloc_zeroed(248320 * (5120 / 128) * 2)?,
+            qs: hip.alloc_zeroed(34816 * (5120 / 16) * 4)?,
+            scales: hip.alloc_zeroed(34816 * (5120 / 128) * 2)?,
             k: 5120,
-            n: 248320,
+            n: 34816,
         };
-        let x_warm = hip.alloc_zeroed(5120 * 2)?;
-        let out_warm = hip.alloc_zeroed(248320 * 4)?;
-        for _ in 0..80 {
-            launch_pq2_matmul(hip, &w_warm, x_warm.ptr(), ptr::null_mut(), out_warm.ptr(), 1)?;
+        let x_warm = hip.alloc_zeroed(480 * 5120 * 2)?;
+        let out_warm = hip.alloc_zeroed(480 * 34816 * 4)?;
+        for _ in 0..40 {
+            launch_pq2_matmul(hip, &w_warm, x_warm.ptr(), ptr::null_mut(), out_warm.ptr(), 480)?;
         }
         hip.sync()?;
     }
@@ -550,6 +576,41 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
                 "  {name:28} M={m:3}: {us:7.1} us | {gbps:6.1} GB/s | {tflops:5.2} TFLOPS (x{count:2} = {:.2} ms)",
                 (us * count as f64) / 1000.0
             );
+            if n == 5120 && (m == 4 || m == 5) {
+                let part = hip.alloc_zeroed(3 * m * n * 4)?;
+                let mut qs_p = w.qs.ptr();
+                let mut sc_p = w.scales.ptr();
+                let mut x_p = x.ptr();
+                let mut part_p = part.ptr();
+                let mut res_p: *mut std::ffi::c_void = ptr::null_mut();
+                let mut out_p = out.ptr();
+                let mut ki = k as i32;
+                let mut ni = n as i32;
+                let mut mi = m as i32;
+                let sk_name = if m == 4 { "pq2_0_gemv_sk3_m4" } else { "pq2_0_gemv_sk3_m5" };
+                for _ in 0..5 {
+                    let mut a1 = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut part_p), arg_ptr(&mut ki), arg_ptr(&mut ni)];
+                    hip.launch(hip.kernel(sk_name), ((n / 32) as u32, 3, 1), (128, 1, 1), 0, &mut a1)?;
+                    let mut a2 = [arg_ptr(&mut part_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+                    hip.launch(hip.kernel("pq2_0_gemv_sk3_reduce"), (((n + 255) / 256) as u32, m as u32, 1), (256, 1, 1), 0, &mut a2)?;
+                }
+                hip.sync()?;
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    let mut a1 = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut part_p), arg_ptr(&mut ki), arg_ptr(&mut ni)];
+                    hip.launch(hip.kernel(sk_name), ((n / 32) as u32, 3, 1), (128, 1, 1), 0, &mut a1)?;
+                    let mut a2 = [arg_ptr(&mut part_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+                    hip.launch(hip.kernel("pq2_0_gemv_sk3_reduce"), (((n + 255) / 256) as u32, m as u32, 1), (256, 1, 1), 0, &mut a2)?;
+                }
+                hip.sync()?;
+                let us_sk = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let gbps_sk = (w_bytes as f64) / (us_sk * 1e3);
+                println!(
+                    "  {name:28} M={m:3} [SK3]: {us_sk:7.1} us | {gbps_sk:6.1} GB/s (x{count:2} = {:.2} ms, delta = {:+.2} ms)",
+                    (us_sk * count as f64) / 1000.0,
+                    ((us_sk - us) * count as f64) / 1000.0
+                );
+            }
         }
     }
 
@@ -602,8 +663,8 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             let mut p0 = out_qkv.ptr(); let mut p1 = out_ab.ptr(); let mut p2 = dt_bias.ptr(); let mut p3 = ssm_a.ptr();
             let mut p4 = ssm_st.ptr();
             let mut p4s = ssm_sc.ptr();
-            let mut p5 = if m > 1 && m <= 5 { snap_ssm.ptr() } else { ptr::null_mut() };
-            let mut p5s = if m > 1 && m <= 5 { snap_ssm_sc.ptr() } else { ptr::null_mut() };
+            let mut p5 = if m > 1 && m <= 5 { snap_ssm.ptr() } else { ssm_st.ptr() };
+            let mut p5s = if m > 1 && m <= 5 { snap_ssm_sc.ptr() } else { ssm_sc.ptr() };
             let mut p6 = gdn_out.ptr();
             if m > 5 {
                 let mut args = [arg_ptr(&mut p0), arg_ptr(&mut p1), arg_ptr(&mut p2), arg_ptr(&mut p3), arg_ptr(&mut p4), arg_ptr(&mut p4s), arg_ptr(&mut p6), arg_ptr(&mut mi)];
@@ -669,16 +730,28 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             vss.push(hip.alloc_zeroed(stride * 4 * 8 * 2)?);
         }
         hip.sync()?;
-        let kv_bytes_16l = 65536.0 * 16.0 * 4.0 * 2.0 * (256.0 + 16.0);
-        for &(m_sk, ns_val, use_wmma) in &[
-            (1u32, 60i32, false),
-            (1u32, 60i32, true),
-            (1u32, 90i32, true),
-            (4u32, 30i32, true),
-            (4u32, 60i32, true),
-            (4u32, 90i32, true),
-            (5u32, 60i32, true),
+        for &(ctx_sk, m_sk, ns_val, use_wmma) in &[
+            (18432usize, 4u32, 15i32, true),
+            (18432, 4, 30, true),
+            (18432, 4, 45, true),
+            (18432, 4, 60, true),
+            (18432, 5, 30, true),
+            (18432, 5, 60, true),
+            (32768, 4, 15, true),
+            (32768, 4, 30, true),
+            (32768, 4, 45, true),
+            (32768, 4, 60, true),
+            (65536, 1, 60, false),
+            (65536, 4, 30, true),
+            (65536, 4, 45, true),
+            (65536, 4, 60, true),
+            (65536, 5, 30, true),
+            (65536, 5, 60, true),
         ] {
+            let kvp = [(ctx_sk - 1) as i32];
+            hip.upload(&kv_pos_dev, &kvp)?;
+            hip.sync()?;
+            let kv_bytes_16l = (ctx_sk as f64) * 16.0 * 4.0 * 2.0 * (256.0 + 16.0);
             let max_ctx_i32 = stride as i32;
             let mi = m_sk as i32;
             let q_p = q_buf.ptr();
@@ -715,7 +788,7 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             let eff_gbps = kv_bytes_16l / (ms_16l * 1e6);
             let tag = if use_wmma { "WMMA  " } else { "SCALAR" };
             println!(
-                "  ctx=65536 M={m_sk} {tag} splits={ns_val:2}: {:6.1} us/layer | x16 = {ms_16l:6.2} ms | COLD KV_BW = {eff_gbps:5.1} GB/s ({:.2} ms/q)",
+                "  ctx={ctx_sk:5} M={m_sk} {tag} splits={ns_val:2}: {:6.1} us/layer | x16 = {ms_16l:6.2} ms | COLD KV_BW = {eff_gbps:5.1} GB/s ({:.2} ms/q)",
                 ms_16l * 1000.0 / 16.0, ms_16l / (m_sk as f64)
             );
         }
@@ -863,9 +936,12 @@ fn main() -> Result<(), String> {
             let kv_layers: u64 = if enable_mtp_alloc { 17 } else { 16 };
             let bytes_per_tok: u64 = kv_layers * 2 * 4 * (256 + 16); // Q8_0 K+V + FP16 scales
             let gdn_elem: u64 = if args.fp32_ssm { 4 } else { 2 };
-            let gdn_copies: u64 = if enable_snaps { 7 } else { 2 }; // live + snaps + prompt checkpoint
-            let gdn_bytes: u64 =
-                gdn_copies * (48 * 48 * 128 * 128 * gdn_elem + 48 * 10240 * 3 * 4);
+            let gdn_ssm_copies: u64 = if enable_snaps { 3 } else { 2 }; // live + alt + prompt ckpt
+            let gdn_conv_copies: u64 = if enable_snaps { 7 } else { 2 }; // live + 5 snaps + prompt ckpt
+            let verify_buf_bytes: u64 = if enable_snaps { 10_000_000 } else { 0 };
+            let gdn_bytes: u64 = gdn_ssm_copies * (48 * 48 * 128 * 128 * gdn_elem)
+                + gdn_conv_copies * (48 * 10240 * 3 * 4)
+                + verify_buf_bytes;
             let scratch_bytes: u64 = 480_000_000;
             let side_slot_reserve: u64 = if args.fp32_ssm { 500_000_000 } else { 420_000_000 };
             let wddm_and_free_headroom: u64 = 3_200_000_000; // ~1.35 GB WDDM desktop + >=1.85 GB free
@@ -1324,8 +1400,8 @@ fn main() -> Result<(), String> {
 
                 if n_acc < k_draft {
                     state.kv_pos = kv_before + 1 + n_acc;
-                    state.rollback_gdn_to_slot(&hip, n_acc)?;
                 }
+                state.finish_verify_gdn(&hip, &model, k_draft, n_acc, args.use_graph)?;
 
                 lookup_hist.push(next_tok);
                 for j in 0..n_acc {
@@ -1403,26 +1479,42 @@ fn main() -> Result<(), String> {
                     true,
                     use_gpu_topk,
                 )?;
+                let mut cum_p = 1.0f32;
                 let d0 = if greedy {
                     d0_opt.unwrap()
                 } else if use_gpu_topk {
                     let (vals, ids) = state.topk_row(0);
                     let (d, qp) = sampler.sample_with_probs_from_topk(vals, ids);
+                    let p0 = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
+                    cum_p *= p0;
                     draft_probs.push(qp);
                     d
                 } else {
                     hip.download(&mut state.host_logits, &state.logits)?;
                     let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                    let p0 = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
+                    cum_p *= p0;
                     draft_probs.push(qp);
                     d
                 };
                 drafts.push(d0);
 
-                // Chain remaining draft steps 1 .. active_mtp-1
+                // Chain remaining draft steps (confidence-gated M=5 extension at cum_p >= 0.65)
+                let max_chain = if !greedy
+                    && active_mtp == 3
+                    && state.kv_pos + MAX_MTP_DRAFT + 1 < args.ctx_len
+                {
+                    MAX_MTP_DRAFT
+                } else {
+                    active_mtp
+                };
                 let mut last_draft = d0;
                 let mut chain_pos = pending_mtp_pos.last().unwrap()[0] + 1;
-                for _s in 1..active_mtp {
+                for s in 1..max_chain {
                     if tok.is_stop_token(last_draft) {
+                        break;
+                    }
+                    if !greedy && s >= active_mtp && cum_p < 0.65 {
                         break;
                     }
                     let h_out_ptr = state.mtp_h_out.ptr();
@@ -1441,11 +1533,15 @@ fn main() -> Result<(), String> {
                     } else if use_gpu_topk {
                         let (vals, ids) = state.topk_row(0);
                         let (d, qp) = sampler.sample_with_probs_from_topk(vals, ids);
+                        let ps = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
+                        cum_p *= ps;
                         draft_probs.push(qp);
                         d
                     } else {
                         hip.download(&mut state.host_logits, &state.logits)?;
                         let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                        let ps = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
+                        cum_p *= ps;
                         draft_probs.push(qp);
                         d
                     };
@@ -1552,11 +1648,11 @@ fn main() -> Result<(), String> {
                 lookup_cooldown = 2;
             }
 
-            // Rollback trunk KV & GDN state if not all drafts accepted
+            // Complete double-buffered GDN verify (flip bank on full accept, replay on reject)
             if n_acc < k_draft {
                 state.kv_pos = kv_before + 1 + n_acc;
-                state.rollback_gdn_to_slot(&hip, n_acc)?;
             }
+            state.finish_verify_gdn(&hip, &model, k_draft, n_acc, args.use_graph)?;
 
             state.mtp_kv_pos = mtp_kv_base + n_lead;
 
