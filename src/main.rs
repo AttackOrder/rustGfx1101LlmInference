@@ -237,7 +237,7 @@ fn parse_args() -> CliArgs {
                      \t-p, --prompt <text>      User prompt\n\
                      \t--system <text>          System prompt\n\
                      \t-n, --max-tokens <N>     Tokens to generate (default: 256 CLI, 2048 server)\n\
-                     \t-c, --ctx-len <N>        KV cache capacity (default: 4096 CLI, 8192 server)\n\
+                     \t-c, --ctx-len <N>        KV cache capacity (default: 4096 CLI, auto up to 131072 in server leaving >=1.5 GiB free in Task Manager)\n\
                      \t--temp <F>               Temperature (0 = greedy, default: 0.0)\n\
                      \t--mtp <K>                MTP speculative draft steps 0..4 (default: 2)\n\
                      \t--no-mtp                 Disable MTP speculative decoding\n\
@@ -852,9 +852,43 @@ fn main() -> Result<(), String> {
                 None
             }
         };
+        let ctx_len = if args.ctx_len_set {
+            args.ctx_len
+        } else {
+            // Auto-size server context (up to 131072, 8192-aligned) accounting for Windows WDDM
+            // desktop/app VRAM (~1.3 GiB not subtracted by hipMemGetInfo), GDN state, scratch,
+            // and the lazy ctx=2048 side slot so Windows Task Manager keeps >= 1.5 GiB free.
+            let enable_mtp_alloc = model.mtp.is_some() && args.mtp_draft > 0;
+            let enable_snaps = enable_mtp_alloc || args.lookup_draft > 0;
+            let kv_layers: u64 = if enable_mtp_alloc { 17 } else { 16 };
+            let bytes_per_tok: u64 = kv_layers * 2 * 4 * (256 + 16); // Q8_0 K+V + FP16 scales
+            let gdn_elem: u64 = if args.fp32_ssm { 4 } else { 2 };
+            let gdn_copies: u64 = if enable_snaps { 6 } else { 1 };
+            let gdn_bytes: u64 =
+                gdn_copies * (48 * 48 * 128 * 128 * gdn_elem + 48 * 10240 * 3 * 4);
+            let scratch_bytes: u64 = 480_000_000;
+            let side_slot_reserve: u64 = if args.fp32_ssm { 500_000_000 } else { 420_000_000 };
+            let wddm_and_free_headroom: u64 = 3_200_000_000; // ~1.35 GB WDDM desktop + >=1.85 GB free
+            let non_kv_total =
+                gdn_bytes + scratch_bytes + side_slot_reserve + wddm_and_free_headroom;
+            let auto_ctx = hip
+                .mem_info()
+                .map(|(free, _)| {
+                    let avail = (free as u64).saturating_sub(non_kv_total);
+                    let raw_toks = (avail / bytes_per_tok) as usize;
+                    let aligned = (raw_toks / 8192) * 8192;
+                    aligned.clamp(8192, 131072)
+                })
+                .unwrap_or(65536);
+            eprintln!(
+                "[state] Auto-selected default ctx={} (reserving WDDM + side slot + >=1.5 GiB free VRAM; pass -c <N> to override)",
+                auto_ctx
+            );
+            auto_ctx
+        };
         let srv_cfg = server::ServerConfig {
             bind_addr,
-            ctx_len: if args.ctx_len_set { args.ctx_len } else { 8192 },
+            ctx_len,
             default_max_tokens: if args.max_tokens_set { args.max_tokens } else { 2048 },
             default_temp: args.temperature,
             default_top_k: args.top_k,

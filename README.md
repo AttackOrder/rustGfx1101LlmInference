@@ -102,10 +102,10 @@ cargo build --release
 Run from **Windows Command Prompt (`cmd`)** in the repository folder:
 
 ```bat
-rem Start server on 127.0.0.1:8080 (default ctx=8192, max_tokens=2048, FP32 GDN SSM state)
+rem Start server on 127.0.0.1:8080 (auto-sizes ctx while leaving >=1.5 GiB free in Task Manager, FP32 GDN SSM state)
 target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 --mtp 3
 
-rem Full 128K context server inside 16 GB VRAM (~12.6 GB --no-mtp, ~13.8 GB --mtp 3)
+rem Explicitly force full 128K context inside 16 GB VRAM
 target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 -c 131072 --mtp 3
 
 rem Coding-agent mode without MTP weights: fast ~66 tok/s fallback + 142-189 tok/s prompt-lookup edits
@@ -141,7 +141,7 @@ Point any OpenAI-compatible agent harness (Cline, Roo Code, OpenCode, Aider, Pyt
 | `-p, --prompt <text>` | *(built-in)* | User prompt |
 | `--system <text>` | — | Optional system prompt |
 | `-n, --max-tokens <N>` | `256` (`2048` server) | Maximum tokens to generate |
-| `-c, --ctx-len <N>` | `4096` (`8192` server) | KV cache capacity |
+| `-c, --ctx-len <N>` | `4096` (auto up to `131072` server) | KV cache capacity (`--serve` auto-sizes to leave `>= 1.5 GiB` free VRAM in Task Manager incl. WDDM + side slot) |
 | `--temp <F>` | `0.0` | Sampling temperature (`0.0` = greedy; `--mtp` and `--lookup` also support lossless rejection sampling for `--temp > 0`) |
 | `--top-k`, `--top-p`, `--min-p`, `--seed` | `20`, `0.95`, `0.05`, `42` | Sampling parameters when `--temp > 0` |
 | `--mtp <K>` / `--no-mtp` | `2` | MTP speculative draft steps (`0..4`) |
