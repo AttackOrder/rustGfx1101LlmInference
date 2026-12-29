@@ -1,6 +1,6 @@
 ---
 title: Vision Encoder (mmproj-BF16)
-date: 2026-12-28
+date: 2026-12-29
 tags:
   - architecture
   - vision
@@ -11,7 +11,9 @@ tags:
 
 # Vision Encoder (`Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf`)
 
-`src/vision.rs` implements the complete `qwen3vl_merger` Vision Transformer on `gfx1101`, encoding arbitrary PNG/JPEG/BMP/WebP images directly into the LLM's `5120`-dim primal embedding space in VRAM (`~260 ms` for a `512×512` image).
+`src/vision.rs` implements the complete `qwen3vl_merger` Vision Transformer on `gfx1101`, encoding arbitrary PNG/JPEG/BMP/WebP images directly into the LLM's `5120`-dim primal embedding space in VRAM (`~259.6 ms` for a `512×512` image, `~375–395 ms` load time).
+
+In `--serve` mode, **vision is enabled by default**: `src/main.rs` automatically discovers and loads `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` from the model directory or current working directory (`--no-vision` opts out to save `~0.93 GB` VRAM, or `--mmproj <path>` overrides the path). OpenAI `image_url` data URLs (`data:image/...;base64,...`) are decoded directly in `src/server.rs`.
 
 Back to [[Home]] | See also: [[System Overview]], [[Hybrid Attention & Gated DeltaNet]]
 
@@ -35,9 +37,10 @@ Back to [[Home]] | See also: [[System Overview]], [[Hybrid Attention & Gated Del
    - `vit_rope_2d_qkv`: 2D Vision RoPE (`16` heads, `head_dim = 72`, `n_dims = 36`, sections `[18, 18]`, `freq_base = 10000.0`): first 18 pairs rotate by patch `y`, next 18 pairs by patch `x`.
    - `vit_attention_f32`: Bidirectional online-softmax multi-head attention (`scale = 1/sqrt(72)`).
    - FFN: `1152 -> 4304` (fused tanh-approx GELU in WMMA epilogue) $\rightarrow$ `4304 -> 1152` (fused residual add).
-   - *(Note: all 27 entries of `clip.vision.is_deepstack_layers` are `false` in this model, so no DeepStack branches exist.)*
+   - *(All 27 entries of `clip.vision.is_deepstack_layers` are `false` in this model, so no DeepStack branches exist.)*
 5. **Post-LayerNorm & 2×2 Spatial Merger**:
    - `v.post_ln` (`1152`) $\rightarrow$ reinterpret `[n_pos, 1152]` as `[n_vis_tokens, 4608]` $\rightarrow$ `mm.0` (`4608 -> 4608`, GELU) $\rightarrow$ `mm.2` (`4608 -> 5120`, BF16).
 6. **3D M-RoPE Injection into LLM**:
    - Replaces `<|image_pad|>` between `<|vision_start|>` and `<|vision_end|>` with the `n_vis_tokens = grid_h * grid_w` GPU vectors via direct D2D copy into `state.x`.
    - Assigns 3D M-RoPE coordinates `(p, p + ty, p + tx)` to each visual token, then advances text positions by `max(grid_h, grid_w)`.
+   - Multimodal turns bypass text-only prefix caching in `src/server.rs` (`encoded_img.is_none()` guard) so visual embeddings never alias text token IDs.

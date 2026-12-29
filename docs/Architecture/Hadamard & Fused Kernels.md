@@ -1,6 +1,6 @@
 ---
 title: Hadamard & Fused Kernels
-date: 2026-12-28
+date: 2026-12-29
 tags:
   - architecture
   - hadamard
@@ -9,7 +9,7 @@ tags:
   - gfx1101
 ---
 
-# Blockwise Hadamard Rotation & Kernel Fusion
+# Blockwise Hadamard Rotation & Fused Kernel Suite
 
 Ternary-Bonsai-2.5 folds a normalized Sylvester Walsh-Hadamard transform $H_{1024}$ and explicit $\pm 1$ sign flips $D$ into all 401 `PQ2_0` matmul weights ($W_f = W D H$), and stores `token_embd.weight` in the rotated basis. Since $H^2 = I$ and $D^2 = I$:
 
@@ -46,14 +46,15 @@ In `gdn_norm_gate_perm_fwht_6144`, this permutation costs **zero extra memory tr
 
 ---
 
-## 3. Fused Kernel Catalog
+## 3. Fused & Specialized Kernel Catalog (43 Kernels, 0 Spills)
 
-| Kernel | Fused Operations | Output | Used In |
-|---|---|---|---|
-| `embed_pq2_0_inv_hadamard` | PQ2_0 row dequant + `FWHT-1024` + `signs_5120` | FP32 `[M, 5120]` | Trunk & MTP embedding |
-| `rmsnorm_sign_fwht_5120` | Full 5120-d RMSNorm + optional unrotated FP32 save + `signs_5120` + 5× `FWHT-1024` | FP16 `[M, 5120]` (+ optional FP32) | Every layer's `attn_norm`, `post_attention_norm`, `output_norm`, MTP `shared_head_norm` |
-| `swiglu_sign_fwht_f16` | `silu(gate) * up` + `signs_17408` + 17× `FWHT-1024` | FP16 `[M, 17408]` | All 64 trunk FFNs before `ffn_down` |
-| `gdn_norm_gate_perm_fwht_6144` | Per-head RMSNorm + `silu(z)` + tiled$\rightarrow$grouped permute + `signs_6144` + 6× `FWHT-1024` | FP16 `[M, 6144]` | All 48 GDN layers before `ssm_out` |
-| `attn_gate_sign_fwht_6144` | `attn_out * sigmoid(gate)` + `signs_6144` + 6× `FWHT-1024` | FP16 `[M, 6144]` | All 16 Full Attn layers before `attn_output` |
-| `pq2_0_gemv_*` / `pq2_0_gemm_wmma` | Matmul + optional `residual` add epilogue | FP32 `[M, N]` | Eliminates 128 standalone residual-add launches per token |
-| Weight concatenation at load | `Q+K+V` (14336), `QKV+Gate` (16384), `Gate+Up` (34816), `Alpha+Beta` (96) | Single fused matrix | Cuts projection kernel count in half |
+| Family | Kernels | Fused Operations & Specialization |
+|---|---|---|
+| **PQ2_0 Matmul** (10) | `pq2_0_gemv_m1`, `m2..m5`, `sk3_m4/m5`, `sk3_reduce`, `wmma_m16`, `wmma` | 2-bit bit-trick unpack + matmul + optional fused residual add; SMEM-`x` `s_load` for `M=2..5`; Split-K=3 for `ffn_down`; `64×128` 49 TFLOPS WMMA for prefill |
+| **Q4_0 / F16 Matmul** (2) | `q4_0_gemv_batch`, `f16_gemv_batch` | `blk.64` MTP Q4_0 projections (FP16 bit-trick unpack + residual epilogue) and FP16 `alpha+beta` helper |
+| **Hadamard & Norm Fusion** (8) | `embed_pq2_0_inv_hadamard`, `rmsnorm_sign_fwht_5120`, `rmsnorm_f32`, `swiglu_sign_fwht_f16`, `sign_fwht_f16`, `swiglu_f32`, `attn_gate_sign_fwht_6144`, `attn_gate_f32` | 5-block parallel `rmsnorm_sign_fwht_5120` (`grid = (5, M)`, outputs FP16 rotated + optional FP32 unrotated); fused SwiGLU+FWHT and AttnGate+FWHT eliminate standalone rotation dispatches |
+| **Gated DeltaNet** (7) | `gdn_conv1d_and_alpha_beta`, `_prefill`, `gated_delta_net_step_f32`, `_prefill_f32`, `gated_delta_net_step`, `_prefill`, `gdn_norm_gate_perm_fwht_6144` | 176-block fused Conv1D + SiLU + Q/K L2-norm + FP16 `ssm_alpha_beta` (80 Conv1D + 96 AlphaBeta blocks in 1 launch, saving 48 barriers/step); register-resident FP32 & factorized FP16 ($S = c \cdot U$) recurrent updates with double-buffered verify; tiled$\rightarrow$grouped norm+gate+FWHT |
+| **Full Attention Q8_0** (9) | `full_attn_qknorm_imrope_kvwrite`, `full_attn_kvwrite_only`, `full_attn_qnorm_imrope_only`, `full_attn_flash`, `full_attn_gqa_splitk`, `_reduce`, `_wmma_g1`, `_wmma_g2`, `full_attn_flash_prefill_q8` | Per-32 Q8_0 head-major KV write + IMROPE; split MTP `kvwrite_only` / `qnorm_imrope_only`; `sudot4`+DPP scalar Split-K (`408.7 GB/s`); 3-barrier pipelined WMMA Split-K (`335–373 GB/s`); 6-wave `BK=16` FA2 prefill (`13 TFLOPS`) |
+| **MTP & Logit Heads** (3) | `concat_2_5120`, `argmax_vocab_f32`, `topk32_vocab_f32` | MTP `[enorm \|\| hnorm]` concat; single-pass GPU argmax; exact sorted GPU top-32 over 248,320 logits (`256 B/row` pinned DMA, captured directly inside non-greedy HIP Graphs) |
+| **Vision (mmproj-BF16)** (4) | `bf16_gemm_wmma`, `vit_layernorm_f32`, `vit_rope_2d_qkv`, `vit_attention_f32` | 64×64 BF16 WMMA with fused GELU/residual epilogue, ViT LayerNorm, 2D RoPE, bidirectional ViT attention |
+| **Load-Time Matrix Fusion** | `src/repack.rs` | Fuses `Q+K+V` (14336), `QKV+Gate` (16384), `Gate+Up` (34816), and FP16 `Alpha+Beta` (96) at load time |
