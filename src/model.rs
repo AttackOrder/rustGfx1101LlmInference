@@ -220,6 +220,8 @@ pub fn register_all_kernels(hip: &mut HipContext) -> Result<(), String> {
         "full_attn_gqa_splitk_wmma_g2",
         "full_attn_gqa_splitk_reduce",
         "full_attn_flash_prefill_q8",
+        "full_attn_flash_prefill_q8_splitk",
+        "full_attn_flash_prefill_splitk_reduce",
         "concat_2_5120",
         "argmax_vocab_f32",
         "topk32_vocab_f32",
@@ -1331,6 +1333,30 @@ fn enqueue_gdn_replay(
 // Core Trunk Kernel Enqueue (Pure GPU ops — 100% HIP-Graph-capturable!)
 // ============================================================================
 #[allow(clippy::too_many_arguments)]
+/// Choose Split-KV count for small-M prefill (M = 6..448) at deep context (kv_pos >= 4096)
+/// so incremental agent follow-ups fill all 60 CUs on gfx1101 with ZERO extra VRAM
+/// (reuses unused `state.ffn_gate_up` and `state.ffn_mid_f32` during FullAttention).
+#[inline]
+pub fn prefill_splitk_splits(m: usize, kv_pos: usize, max_batch: usize) -> usize {
+    if m <= MAX_MTP_DRAFT + 1 || kv_pos < 4096 {
+        return 1;
+    }
+    let q_blocks = (m + 31) / 32;
+    if 4 * q_blocks >= 60 {
+        return 1;
+    }
+    let target = if q_blocks <= 7 {
+        15 / q_blocks
+    } else if q_blocks <= 10 {
+        3
+    } else {
+        1
+    };
+    let max_fit = (max_batch * 2 * N_FF) / (m * N_HEAD * HEAD_DIM);
+    let max_by_kv = ((kv_pos + m) / 128).max(1);
+    target.min(max_fit).min(max_by_kv).max(1)
+}
+
 fn enqueue_trunk_body(
     hip: &HipContext,
     model: &BonsaiModel,
@@ -1655,6 +1681,8 @@ fn enqueue_trunk_body(
                     )?;
                 }
                 if m > MAX_MTP_DRAFT + 1 {
+                    let q_blocks = (m + 31) / 32;
+                    let prefill_splits = prefill_splitk_splits(m, state.kv_pos, state.max_batch);
                     let mut q_p = state.attn_q_f16.ptr();
                     let mut kc_p = state.k_caches[*full_attn_idx].ptr();
                     let mut ks_p = state.k_scales[*full_attn_idx].ptr();
@@ -1664,24 +1692,65 @@ fn enqueue_trunk_body(
                     let mut kvp_p = state.kv_pos_dev.ptr();
                     let mut mi = m as i32;
                     let mut max_ctx = state.kv_stride as i32;
-                    let mut args = [
-                        arg_ptr(&mut q_p),
-                        arg_ptr(&mut kc_p),
-                        arg_ptr(&mut ks_p),
-                        arg_ptr(&mut vc_p),
-                        arg_ptr(&mut vs_p),
-                        arg_ptr(&mut out_p),
-                        arg_ptr(&mut kvp_p),
-                        arg_ptr(&mut mi),
-                        arg_ptr(&mut max_ctx),
-                    ];
-                    hip.launch(
-                        hip.kernel("full_attn_flash_prefill_q8"),
-                        (((m + 31) / 32) as u32, 4, 1),
-                        (384, 1, 1),
-                        0,
-                        &mut args,
-                    )?;
+                    if prefill_splits > 1 {
+                        // Reuse unused FFN scratch buffers for Split-KV partials -> ZERO extra VRAM!
+                        let mut po_p = state.ffn_gate_up.ptr();
+                        let mut pml_p = state.ffn_mid_f32.ptr();
+                        let mut ns = prefill_splits as i32;
+                        let mut a1 = [
+                            arg_ptr(&mut q_p),
+                            arg_ptr(&mut kc_p),
+                            arg_ptr(&mut ks_p),
+                            arg_ptr(&mut vc_p),
+                            arg_ptr(&mut vs_p),
+                            arg_ptr(&mut po_p),
+                            arg_ptr(&mut pml_p),
+                            arg_ptr(&mut kvp_p),
+                            arg_ptr(&mut mi),
+                            arg_ptr(&mut max_ctx),
+                            arg_ptr(&mut ns),
+                        ];
+                        hip.launch(
+                            hip.kernel("full_attn_flash_prefill_q8_splitk"),
+                            (q_blocks as u32, 4, prefill_splits as u32),
+                            (384, 1, 1),
+                            0,
+                            &mut a1,
+                        )?;
+                        let mut a2 = [
+                            arg_ptr(&mut po_p),
+                            arg_ptr(&mut pml_p),
+                            arg_ptr(&mut out_p),
+                            arg_ptr(&mut mi),
+                            arg_ptr(&mut ns),
+                        ];
+                        hip.launch(
+                            hip.kernel("full_attn_flash_prefill_splitk_reduce"),
+                            (24, m as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            &mut a2,
+                        )?;
+                    } else {
+                        let mut args = [
+                            arg_ptr(&mut q_p),
+                            arg_ptr(&mut kc_p),
+                            arg_ptr(&mut ks_p),
+                            arg_ptr(&mut vc_p),
+                            arg_ptr(&mut vs_p),
+                            arg_ptr(&mut out_p),
+                            arg_ptr(&mut kvp_p),
+                            arg_ptr(&mut mi),
+                            arg_ptr(&mut max_ctx),
+                        ];
+                        hip.launch(
+                            hip.kernel("full_attn_flash_prefill_q8"),
+                            (q_blocks as u32, 4, 1),
+                            (384, 1, 1),
+                            0,
+                            &mut args,
+                        )?;
+                    }
                 } else if attn_splits > 0 {
                     let mut q_p = state.attn_q.ptr();
                     let mut kc_p = state.k_caches[*full_attn_idx].ptr();

@@ -653,6 +653,121 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
         }
         println!("  full_attn_flash_prefill_q8(M=37, kv=45..82) max_abs_err = {max_err:.2e} (vs f16-P ref: {max_err_f16p:.2e})");
         assert!(max_err < 5e-3 && max_err_f16p < 4e-3, "full_attn_flash_prefill_q8 failed: max_abs_err={max_err}, f16p={max_err_f16p}");
+
+        // Verify Split-KV FA2 prefill (full_attn_flash_prefill_q8_splitk + reduce) against BOTH CPU ref & single-split GPU!
+        // Use kv_start=113, m_fa=37 (causal_end=114..150, across 5 tiles) with n_splits=7 to exercise
+        // full tiles, causal boundary splits, partial tail splits, AND empty splits!
+        let kv_sk = 113usize;
+        let max_ctx_sk = 192usize;
+        let n_splits_test = 7usize;
+        let mut k_q8_sk = vec![0i8; 4 * max_ctx_sk * 256];
+        let mut k_sc_sk = vec![0u16; 4 * max_ctx_sk * 8];
+        let mut v_q8_sk = vec![0i8; 4 * max_ctx_sk * 256];
+        let mut v_sc_sk = vec![0u16; 4 * max_ctx_sk * 8];
+        for h in 0..4usize {
+            for t in 0..(kv_sk + m_fa) {
+                let hpos = h * max_ctx_sk + t;
+                for b in 0..8usize {
+                    k_sc_sk[hpos * 8 + b] = f16::from_f32(0.015 + (next_u32() % 20) as f32 * 0.001).to_bits();
+                    v_sc_sk[hpos * 8 + b] = f16::from_f32(0.015 + (next_u32() % 20) as f32 * 0.001).to_bits();
+                }
+                for d in 0..256usize {
+                    k_q8_sk[hpos * 256 + d] = ((next_u32() % 255) as i32 - 127) as i8;
+                    v_q8_sk[hpos * 256 + d] = ((next_u32() % 255) as i32 - 127) as i8;
+                }
+            }
+        }
+        let kq_sk_dev = hip.alloc(k_q8_sk.len())?;
+        let ks_sk_dev = hip.alloc(k_sc_sk.len() * 2)?;
+        let vq_sk_dev = hip.alloc(v_q8_sk.len())?;
+        let vs_sk_dev = hip.alloc(v_sc_sk.len() * 2)?;
+        let po_sk_dev = hip.alloc_zeroed(n_splits_test * m_fa * 24 * 256 * 4)?;
+        let pml_sk_dev = hip.alloc_zeroed(n_splits_test * m_fa * 24 * 2 * 4)?;
+        let out_sk_dev = hip.alloc_zeroed(m_fa * 24 * 256 * 4)?;
+        let out_1s_dev = hip.alloc_zeroed(m_fa * 24 * 256 * 4)?;
+        hip.upload(&kq_sk_dev, &k_q8_sk)?;
+        hip.upload(&ks_sk_dev, &k_sc_sk)?;
+        hip.upload(&vq_sk_dev, &v_q8_sk)?;
+        hip.upload(&vs_sk_dev, &v_sc_sk)?;
+        hip.upload(&kvp_dev, &[kv_sk as i32])?;
+
+        let mut q_p2 = q_dev.ptr();
+        let mut kc_p2 = kq_sk_dev.ptr();
+        let mut ks_p2 = ks_sk_dev.ptr();
+        let mut vc_p2 = vq_sk_dev.ptr();
+        let mut vs_p2 = vs_sk_dev.ptr();
+        let mut po_p2 = po_sk_dev.ptr();
+        let mut pml_p2 = pml_sk_dev.ptr();
+        let mut o_sk_p = out_sk_dev.ptr();
+        let mut o_1s_p = out_1s_dev.ptr();
+        let mut kvp_p2 = kvp_dev.ptr();
+        let mut mi2 = m_fa as i32;
+        let mut mc2 = max_ctx_sk as i32;
+        let mut ns2 = n_splits_test as i32;
+        let q_blks = ((m_fa + 31) / 32) as u32;
+        let mut a_1s = [
+            arg_ptr(&mut q_p2), arg_ptr(&mut kc_p2), arg_ptr(&mut ks_p2),
+            arg_ptr(&mut vc_p2), arg_ptr(&mut vs_p2), arg_ptr(&mut o_1s_p),
+            arg_ptr(&mut kvp_p2), arg_ptr(&mut mi2), arg_ptr(&mut mc2),
+        ];
+        hip.launch(hip.kernel("full_attn_flash_prefill_q8"), (q_blks, 4, 1), (384, 1, 1), 0, &mut a_1s)?;
+        let mut a_sk = [
+            arg_ptr(&mut q_p2), arg_ptr(&mut kc_p2), arg_ptr(&mut ks_p2),
+            arg_ptr(&mut vc_p2), arg_ptr(&mut vs_p2), arg_ptr(&mut po_p2), arg_ptr(&mut pml_p2),
+            arg_ptr(&mut kvp_p2), arg_ptr(&mut mi2), arg_ptr(&mut mc2), arg_ptr(&mut ns2),
+        ];
+        hip.launch(hip.kernel("full_attn_flash_prefill_q8_splitk"), (q_blks, 4, n_splits_test as u32), (384, 1, 1), 0, &mut a_sk)?;
+        let mut a_red = [
+            arg_ptr(&mut po_p2), arg_ptr(&mut pml_p2), arg_ptr(&mut o_sk_p),
+            arg_ptr(&mut mi2), arg_ptr(&mut ns2),
+        ];
+        hip.launch(hip.kernel("full_attn_flash_prefill_splitk_reduce"), (24, m_fa as u32, 1), (256, 1, 1), 0, &mut a_red)?;
+
+        let mut out_sk_gpu = vec![0.0f32; m_fa * 24 * 256];
+        let mut out_1s_gpu = vec![0.0f32; m_fa * 24 * 256];
+        hip.download(&mut out_sk_gpu, &out_sk_dev)?;
+        hip.download(&mut out_1s_gpu, &out_1s_dev)?;
+
+        let mut max_err_sk_cpu = 0.0f32;
+        let mut max_err_sk_vs_1s = 0.0f32;
+        for m_i in 0..m_fa {
+            let causal_end = kv_sk + m_i + 1;
+            for qh in 0..24usize {
+                let kvh = qh / 6;
+                let mut scores = vec![0.0f32; causal_end];
+                let mut smax = f32::NEG_INFINITY;
+                for t in 0..causal_end {
+                    let hpos = kvh * max_ctx_sk + t;
+                    let mut dot = 0.0f32;
+                    for d in 0..256usize {
+                        let kf = (k_q8_sk[hpos * 256 + d] as f32) * f16::from_bits(k_sc_sk[hpos * 8 + d / 32]).to_f32();
+                        dot += q_f[(m_i * 24 + qh) * 256 + d] * kf;
+                    }
+                    scores[t] = dot;
+                    if dot > smax { smax = dot; }
+                }
+                let mut lsum = 0.0f32;
+                let mut o_ref = [0.0f32; 256];
+                for t in 0..causal_end {
+                    let p = (scores[t] - smax).exp();
+                    lsum += p;
+                    let hpos = kvh * max_ctx_sk + t;
+                    for d in 0..256usize {
+                        let vf = (v_q8_sk[hpos * 256 + d] as f32) * f16::from_bits(v_sc_sk[hpos * 8 + d / 32]).to_f32();
+                        o_ref[d] += p * vf;
+                    }
+                }
+                for d in 0..256usize {
+                    let idx = (m_i * 24 + qh) * 256 + d;
+                    let e_cpu = (out_sk_gpu[idx] - o_ref[d] / lsum).abs();
+                    let e_1s = (out_sk_gpu[idx] - out_1s_gpu[idx]).abs();
+                    if e_cpu > max_err_sk_cpu { max_err_sk_cpu = e_cpu; }
+                    if e_1s > max_err_sk_vs_1s { max_err_sk_vs_1s = e_1s; }
+                }
+            }
+        }
+        println!("  full_attn_flash_prefill_q8_splitk(M=37, kv=113..150, splits=7) max_abs_err = {max_err_sk_cpu:.2e} (vs 1-split GPU: {max_err_sk_vs_1s:.2e})");
+        assert!(max_err_sk_cpu < 5e-3 && max_err_sk_vs_1s < 1e-3, "full_attn_flash_prefill_q8_splitk failed: cpu={max_err_sk_cpu}, vs1s={max_err_sk_vs_1s}");
     }
 
     // Test q4_0_gemm_wmma (M=72, K=128, N=144) against exact CPU Q4_0 reference
@@ -990,12 +1105,14 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
     let v_q8 = hip.alloc_zeroed(max_ctx * 4 * 256)?;
     let v_sc = hip.alloc_zeroed(max_ctx * 4 * 8 * 2)?;
 
-    // Profile Q8_0 WMMA FlashAttention-2 Prefill (16 Full-Attn Layers, M=480 [60 blk], M=960 [120 blk])
-    println!("\n[profile] Q8_0 FlashAttention-2 Prefill (16 Full-Attn Layers):");
+    // Profile Q8_0 WMMA FlashAttention-2 Prefill (16 Full-Attn Layers, RX 7800 XT 60-CU peak = 74.65 TFLOPS)
+    println!("\n[profile] Q8_0 FlashAttention-2 Prefill (16 Full-Attn Layers, peak=74.65 TFLOPS):");
     let q_pre = hip.alloc_zeroed(960 * 24 * 256 * 2)?;
     let out_pre = hip.alloc_zeroed(960 * 24 * 256 * 4)?;
+    let pre_part_o = hip.alloc_zeroed(480 * 34816 * 4)?; // exact size of state.ffn_gate_up
+    let pre_part_ml = hip.alloc_zeroed(480 * 17408 * 4)?; // exact size of state.ffn_mid_f32
     hip.sync()?;
-    for &m_chunk in &[480usize, 960] {
+    for &m_chunk in &[480usize] {
         for &kv_start in &[16384usize, 32768, 65280, 98304] {
             let kvp = [kv_start as i32];
             hip.upload(&kv_pos_dev, &kvp)?;
@@ -1027,9 +1144,72 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             let flops_1l = 4.0 * 24.0 * (m_chunk as f64) * (kv_start as f64 + (m_chunk as f64) * 0.5) * 256.0;
             let tflops = flops_1l / (ms_1l * 1e9);
             println!(
-                "  M={m_chunk:3} ({:3} blk) kv_start={kv_start:5}: {ms_1l:6.2} ms/layer | x16 = {ms_16l:6.1} ms/chunk ({:.2} ms/tok) | {tflops:5.2} TFLOPS",
+                "  M={m_chunk:3} ({:3} blk) kv_start={kv_start:5}: {ms_1l:6.2} ms/layer | x16 = {ms_16l:6.1} ms/chunk ({:.2} ms/tok) | {tflops:5.2} TFLOPS ({:.1}% peak)",
                 4 * gx,
-                ms_16l / (m_chunk as f64)
+                ms_16l / (m_chunk as f64),
+                100.0 * tflops / 74.65
+            );
+        }
+    }
+
+    // Profile Small-M Incremental Agent Follow-Up Prefill (1-split vs Split-KV across 18.8K, 32K, 64K, 96K)
+    println!("\n[profile] Small-M Incremental FA2 Prefill (16 Full-Attn Layers: 1-split vs Split-KV):");
+    for &m_inc in &[30usize, 64, 128, 240] {
+        let gx = ((m_inc + 31) / 32) as u32;
+        for &kv_start in &[18800usize, 32768, 65280, 96000] {
+            let n_sp = crate::model::prefill_splitk_splits(m_inc, kv_start, 480);
+            let kvp = [kv_start as i32];
+            hip.upload(&kv_pos_dev, &kvp)?;
+            hip.sync()?;
+            let mut q_p = q_pre.ptr();
+            let mut kc_p = k_q8.ptr();
+            let mut ks_p = k_sc.ptr();
+            let mut vc_p = v_q8.ptr();
+            let mut vs_p = v_sc.ptr();
+            let mut po_p = pre_part_o.ptr();
+            let mut pml_p = pre_part_ml.ptr();
+            let mut out_p = out_pre.ptr();
+            let mut kvp_p = kv_pos_dev.ptr();
+            let mut mi = m_inc as i32;
+            let mut max_ctx_i32 = max_ctx as i32;
+            let mut ns = n_sp as i32;
+
+            // Baseline 1-split
+            for _ in 0..2 {
+                let mut a = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut out_p), arg_ptr(&mut kvp_p), arg_ptr(&mut mi), arg_ptr(&mut max_ctx_i32)];
+                hip.launch(hip.kernel("full_attn_flash_prefill_q8"), (gx, 4, 1), (384, 1, 1), 0, &mut a)?;
+            }
+            hip.sync()?;
+            let iters = 8;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let mut a = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut out_p), arg_ptr(&mut kvp_p), arg_ptr(&mut mi), arg_ptr(&mut max_ctx_i32)];
+                hip.launch(hip.kernel("full_attn_flash_prefill_q8"), (gx, 4, 1), (384, 1, 1), 0, &mut a)?;
+            }
+            hip.sync()?;
+            let ms_1s_16l = t0.elapsed().as_secs_f64() * 1e3 * 16.0 / iters as f64;
+
+            // Split-KV
+            for _ in 0..2 {
+                let mut a1 = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut kvp_p), arg_ptr(&mut mi), arg_ptr(&mut max_ctx_i32), arg_ptr(&mut ns)];
+                hip.launch(hip.kernel("full_attn_flash_prefill_q8_splitk"), (gx, 4, n_sp as u32), (384, 1, 1), 0, &mut a1)?;
+                let mut a2 = [arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut out_p), arg_ptr(&mut mi), arg_ptr(&mut ns)];
+                hip.launch(hip.kernel("full_attn_flash_prefill_splitk_reduce"), (24, m_inc as u32, 1), (256, 1, 1), 0, &mut a2)?;
+            }
+            hip.sync()?;
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let mut a1 = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut kvp_p), arg_ptr(&mut mi), arg_ptr(&mut max_ctx_i32), arg_ptr(&mut ns)];
+                hip.launch(hip.kernel("full_attn_flash_prefill_q8_splitk"), (gx, 4, n_sp as u32), (384, 1, 1), 0, &mut a1)?;
+                let mut a2 = [arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut out_p), arg_ptr(&mut mi), arg_ptr(&mut ns)];
+                hip.launch(hip.kernel("full_attn_flash_prefill_splitk_reduce"), (24, m_inc as u32, 1), (256, 1, 1), 0, &mut a2)?;
+            }
+            hip.sync()?;
+            let ms_sk_16l = t1.elapsed().as_secs_f64() * 1e3 * 16.0 / iters as f64;
+            println!(
+                "  M={m_inc:3} kv={kv_start:5} (splits={n_sp:2}, {:3} blk): 1-split={ms_1s_16l:6.1} ms -> Split-KV={ms_sk_16l:6.1} ms ({:.2}x faster)",
+                4 * gx * (n_sp as u32),
+                ms_1s_16l / ms_sk_16l
             );
         }
     }
