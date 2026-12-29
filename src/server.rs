@@ -891,8 +891,15 @@ fn parse_single_tool_call(
         });
     }
 
-    // Format 2: Fallback JSON `{"name": "...", "arguments": {...}}`
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+    // Format 2: Fallback JSON `{"name": "...", "arguments": {...}}` (optionally fenced)
+    let json_cand = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|s| s.trim_start())
+        .and_then(|s| s.strip_suffix("```"))
+        .map(|s| s.trim())
+        .unwrap_or(trimmed);
+    if let Ok(v) = serde_json::from_str::<Value>(json_cand) {
         if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
             let args_val = v.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let arguments = match args_val {
@@ -1909,6 +1916,12 @@ fn handle_chat_completions(
             );
         }
 
+        let logged_tcs: Vec<(String, String)> = parsed
+            .tool_calls
+            .iter()
+            .map(|tc| (tc.function.name.clone(), tc.function.arguments.clone()))
+            .collect();
+        let n_tools = req.tools.as_ref().map(|t| t.len()).unwrap_or(0);
         let resp = json!({
             "id": id,
             "object": "chat.completion",
@@ -1928,7 +1941,7 @@ fn handle_chat_completions(
                 }
             }
         });
-        log_request("chat", &stats, false);
+        log_request("chat", &stats, false, finish_reason, n_tools, &logged_tcs);
         let _ = write_json_response(stream, 200, &resp);
         return Ok(());
     }
@@ -1965,7 +1978,9 @@ fn handle_chat_completions(
     let mut pending = String::new();
     let mut tool_call_idx = 0usize;
     let mut emitted_tool_calls = false;
+    let mut logged_tcs: Vec<(String, String)> = Vec::new();
     let mut write_ok = true;
+    let n_tools = req.tools.as_ref().map(|t| t.len()).unwrap_or(0);
 
     let emit_delta = |stream: &mut TcpStream, delta: Value| -> bool {
         let chunk = json!({
@@ -1980,6 +1995,35 @@ fn handle_chat_completions(
             }]
         });
         write_sse_data(stream, &chunk).is_ok()
+    };
+
+    // Standard OpenAI 2-chunk streaming tool_call emission:
+    //   1) Header chunk: index, id, type="function", function={name, arguments:""}
+    //   2) Arguments chunk: index, function={arguments: "{...}"}
+    let emit_tool_call = |stream: &mut TcpStream, idx: usize, tc: &OpenAiToolCall| -> bool {
+        let hdr = json!({
+            "tool_calls": [{
+                "index": idx,
+                "id": tc.id,
+                "type": "function",
+                "function": {
+                    "name": tc.function.name,
+                    "arguments": ""
+                }
+            }]
+        });
+        if !emit_delta(stream, hdr) {
+            return false;
+        }
+        let args_delta = json!({
+            "tool_calls": [{
+                "index": idx,
+                "function": {
+                    "arguments": tc.function.arguments
+                }
+            }]
+        });
+        emit_delta(stream, args_delta)
     };
 
     let stats = run_generation(
@@ -2043,6 +2087,27 @@ fn handle_chat_completions(
                             break;
                         }
                         const TC_OPEN: &str = "<tool_call>";
+                        if emitted_tool_calls {
+                            // After a tool call has been emitted, allow only whitespace or
+                            // additional parallel `<tool_call>` blocks; stop cleanly on trailing prose.
+                            let trimmed_ws = pending.trim_start();
+                            if trimmed_ws.len() != pending.len() {
+                                pending = trimmed_ws.to_string();
+                            }
+                            if pending.is_empty() {
+                                break;
+                            }
+                            if pending.starts_with(TC_OPEN) {
+                                pending = pending[TC_OPEN.len()..].to_string();
+                                phase = StreamPhase::ToolCall;
+                                continue;
+                            }
+                            if TC_OPEN.starts_with(&pending) {
+                                break;
+                            }
+                            pending.clear();
+                            return false;
+                        }
                         if let Some(pos) = pending.find(TC_OPEN) {
                             let before = &pending[..pos];
                             if !before.is_empty()
@@ -2083,18 +2148,17 @@ fn handle_chat_completions(
                                 let idx = tool_call_idx;
                                 tool_call_idx += 1;
                                 emitted_tool_calls = true;
-                                let delta = json!({
-                                    "tool_calls": [{
-                                        "index": idx,
-                                        "id": tc.id,
-                                        "type": "function",
-                                        "function": {
-                                            "name": tc.function.name,
-                                            "arguments": tc.function.arguments
-                                        }
-                                    }]
-                                });
-                                if !emit_delta(stream, delta) {
+                                logged_tcs.push((
+                                    tc.function.name.clone(),
+                                    tc.function.arguments.clone(),
+                                ));
+                                if !emit_tool_call(stream, idx, &tc) {
+                                    write_ok = false;
+                                    return false;
+                                }
+                            } else {
+                                let raw_fallback = format!("<tool_call>{inner}</tool_call>");
+                                if !emit_delta(stream, json!({ "content": raw_fallback })) {
                                     write_ok = false;
                                     return false;
                                 }
@@ -2117,7 +2181,9 @@ fn handle_chat_completions(
                 let _ = emit_delta(stream, json!({ "reasoning_content": pending }));
             }
             StreamPhase::Content => {
-                let _ = emit_delta(stream, json!({ "content": pending }));
+                if !emitted_tool_calls {
+                    let _ = emit_delta(stream, json!({ "content": pending }));
+                }
             }
             StreamPhase::ToolCall => {
                 if let Some(tc) =
@@ -2125,29 +2191,23 @@ fn handle_chat_completions(
                 {
                     let idx = tool_call_idx;
                     emitted_tool_calls = true;
-                    let delta = json!({
-                        "tool_calls": [{
-                            "index": idx,
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments
-                            }
-                        }]
-                    });
-                    let _ = emit_delta(stream, delta);
+                    logged_tcs.push((tc.function.name.clone(), tc.function.arguments.clone()));
+                    let _ = emit_tool_call(stream, idx, &tc);
+                } else {
+                    let raw_fallback = format!("<tool_call>{pending}");
+                    let _ = emit_delta(stream, json!({ "content": raw_fallback }));
                 }
             }
         }
     }
 
+    let final_finish_reason = if emitted_tool_calls {
+        "tool_calls"
+    } else {
+        stats.finish_reason
+    };
+
     if write_ok {
-        let finish_reason = if emitted_tool_calls {
-            "tool_calls"
-        } else {
-            stats.finish_reason
-        };
         let end_chunk = json!({
             "id": id,
             "object": "chat.completion.chunk",
@@ -2156,7 +2216,7 @@ fn handle_chat_completions(
             "choices": [{
                 "index": 0,
                 "delta": {},
-                "finish_reason": finish_reason
+                "finish_reason": final_finish_reason
             }]
         });
         let _ = write_sse_data(stream, &end_chunk);
@@ -2187,7 +2247,7 @@ fn handle_chat_completions(
         let _ = write_sse_done(stream);
     }
 
-    log_request("chat", &stats, true);
+    log_request("chat", &stats, true, final_finish_reason, n_tools, &logged_tcs);
     Ok(())
 }
 
@@ -2269,7 +2329,7 @@ fn handle_completions(
                 "total_tokens": stats.prompt_tokens + stats.completion_tokens
             }
         });
-        log_request("cmpl", &stats, false);
+        log_request("cmpl", &stats, false, stats.finish_reason, 0, &[]);
         let _ = write_json_response(stream, 200, &resp);
         return Ok(());
     }
@@ -2344,11 +2404,18 @@ fn handle_completions(
         let _ = write_sse_done(stream);
     }
 
-    log_request("cmpl", &stats, true);
+    log_request("cmpl", &stats, true, stats.finish_reason, 0, &[]);
     Ok(())
 }
 
-fn log_request(kind: &str, stats: &GenStats, stream: bool) {
+fn log_request(
+    kind: &str,
+    stats: &GenStats,
+    stream: bool,
+    finish_reason: &str,
+    n_tools: usize,
+    tool_calls: &[(String, String)],
+) {
     let new_prefill = stats.prompt_tokens.saturating_sub(stats.cached_tokens);
     let pp_tps = if stats.prefill_ms > 0.0 {
         new_prefill as f64 / (stats.prefill_ms / 1000.0)
@@ -2361,8 +2428,22 @@ fn log_request(kind: &str, stats: &GenStats, stream: bool) {
     } else {
         0.0
     };
+    let tools_info = if n_tools > 0 {
+        format!(" | tools={n_tools}")
+    } else {
+        String::new()
+    };
+    let tc_info = if !tool_calls.is_empty() {
+        let joined: Vec<String> = tool_calls
+            .iter()
+            .map(|(name, args)| format!("{name}({args})"))
+            .collect();
+        format!(" [{}]", joined.join(", "))
+    } else {
+        String::new()
+    };
     eprintln!(
-        "[server/{kind}{}] prompt={} (cached={}, new={} in {:.1}ms / {:.1} tok/s) | gen={} in {:.2}s ({:.2} tok/s) | finish={}",
+        "[server/{kind}{}] prompt={} (cached={}, new={} in {:.1}ms / {:.1} tok/s) | gen={} in {:.2}s ({:.2} tok/s){} | finish={}{}",
         if stream { ":sse" } else { "" },
         stats.prompt_tokens,
         stats.cached_tokens,
@@ -2372,6 +2453,8 @@ fn log_request(kind: &str, stats: &GenStats, stream: bool) {
         stats.completion_tokens,
         stats.decode_ms / 1000.0,
         tg_tps,
-        stats.finish_reason
+        tools_info,
+        finish_reason,
+        tc_info
     );
 }

@@ -116,6 +116,7 @@ def run_benchmark(args: argparse.Namespace) -> List[BenchResult]:
         f"127.0.0.1:{args.port}",
         "-c",
         str(ctx_alloc),
+        "--no-vision",
     ]
     if args.mtp is not None and args.mtp > 0:
         cmd += ["--mtp", str(args.mtp)]

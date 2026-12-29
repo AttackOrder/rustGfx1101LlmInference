@@ -111,8 +111,8 @@ target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --ser
 rem Coding-agent mode without MTP weights: fast ~66 tok/s fallback + 142-189 tok/s prompt-lookup edits
 target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 --no-mtp --lookup 4
 
-rem With multimodal vision support enabled
-target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 --mtp 3 --mmproj Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf
+rem Disable multimodal vision auto-loading to save ~0.93 GB VRAM
+target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 --mtp 3 --no-vision
 ```
 *(In PowerShell, prefix the executable with `.\`, e.g. `.\target\release\bonsai-gfx1101.exe ...`.)*
 Point any OpenAI-compatible agent harness (Cline, Roo Code, OpenCode, Aider, Python `openai` SDK, etc.) at `http://127.0.0.1:8080/v1` with model `Ternary-Bonsai-2.5-27B`:
@@ -134,7 +134,8 @@ Point any OpenAI-compatible agent harness (Cline, Roo Code, OpenCode, Aider, Pyt
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-m, --model <path>` | `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf` | Path to the PQ2_0 GGUF model |
-| `--mmproj <path>` | `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` | Path to the BF16 vision projector (auto-set when `--image` is given) |
+| `--mmproj <path>` | `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` | Path to the BF16 vision projector (auto-loaded by `--serve` and `--image` if present) |
+| `--no-vision` | off | Opt-out of automatic vision encoder loading in `--serve` mode |
 | `--image <path>` | — | Input image (`png`, `jpeg`, `bmp`, `webp`) |
 | `--max-pixels <N>` | `589824` (`768×768`) | Max resized pixel budget for vision encoding |
 | `-p, --prompt <text>` | *(built-in)* | User prompt |

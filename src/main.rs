@@ -28,6 +28,7 @@ static KERNEL_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bonsai_gf
 struct CliArgs {
     model_path: String,
     mmproj_path: Option<String>,
+    no_vision: bool,
     image_path: Option<String>,
     prompt: String,
     system: Option<String>,
@@ -57,6 +58,7 @@ fn parse_args() -> CliArgs {
     let mut cfg = CliArgs {
         model_path: "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf".to_string(),
         mmproj_path: None,
+        no_vision: false,
         image_path: None,
         prompt: "Explain why RDNA3 wave32 is well suited for ternary matrix-vector multiplication in 3 concise sentences.".to_string(),
         system: None,
@@ -93,6 +95,10 @@ fn parse_args() -> CliArgs {
             "--mmproj" => {
                 i += 1;
                 cfg.mmproj_path = Some(args[i].clone());
+                cfg.no_vision = false;
+            }
+            "--no-vision" => {
+                cfg.no_vision = true;
             }
             "--image" => {
                 i += 1;
@@ -224,7 +230,8 @@ fn parse_args() -> CliArgs {
                     "bonsai-gfx1101 — gfx1101-native Rust engine for Ternary-Bonsai-2.5-27B (PQ2_0 + MTP + mmproj BF16)\n\
                      Options:\n\
                      \t-m, --model <path>       PQ2_0 GGUF path\n\
-                     \t--mmproj <path>          mmproj BF16 GGUF path\n\
+                     \t--mmproj <path>          mmproj BF16 GGUF path (auto-loaded by --serve if present)\n\
+                     \t--no-vision              Disable vision encoder auto-loading in --serve mode\n\
                      \t--image <path>           Input image (enables vision encoder)\n\
                      \t-p, --prompt <text>      User prompt\n\
                      \t--system <text>          System prompt\n\
@@ -741,7 +748,9 @@ fn main() -> Result<(), String> {
 
     // 1b. OpenAI-compatible HTTP Server mode (--serve)
     if let Some(bind_addr) = args.serve_addr {
-        let vision = if let Some(ref mm_path) = args.mmproj_path {
+        let vision = if args.no_vision {
+            None
+        } else if let Some(ref mm_path) = args.mmproj_path {
             let tv_load = Instant::now();
             let vit = VisionEncoder::load(&hip, mm_path)?;
             eprintln!(
@@ -751,7 +760,33 @@ fn main() -> Result<(), String> {
             );
             Some(vit)
         } else {
-            None
+            const DEFAULT_MMPROJ: &str = "Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf";
+            let beside_model = std::path::Path::new(&args.model_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(DEFAULT_MMPROJ));
+            let found_path = beside_model
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let cwd_p = std::path::PathBuf::from(DEFAULT_MMPROJ);
+                    if cwd_p.is_file() { Some(cwd_p) } else { None }
+                });
+            if let Some(mm_path) = found_path {
+                let mm_str = mm_path.to_string_lossy().into_owned();
+                let tv_load = Instant::now();
+                let vit = VisionEncoder::load(&hip, &mm_str)?;
+                eprintln!(
+                    "[vision] Auto-loaded {} in {:.1} ms (pass --no-vision to disable)",
+                    mm_str,
+                    tv_load.elapsed().as_secs_f64() * 1000.0
+                );
+                Some(vit)
+            } else {
+                eprintln!(
+                    "[vision] {DEFAULT_MMPROJ} not found next to model or in cwd; starting with vision=false (pass --mmproj <path> or --no-vision)"
+                );
+                None
+            }
         };
         let srv_cfg = server::ServerConfig {
             bind_addr,
