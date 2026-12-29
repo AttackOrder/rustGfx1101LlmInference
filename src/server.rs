@@ -49,6 +49,9 @@ struct PrefixCache {
     tokens: Vec<u32>,
     mtp_active: bool,
     mtp_h_saved: usize,
+    prompt_len: usize,
+    prompt_mtp_kv_pos: usize,
+    has_prompt_ckpt: bool,
     last_was_stream: bool,
     last_had_tools: bool,
 }
@@ -59,6 +62,9 @@ impl PrefixCache {
             tokens: Vec::new(),
             mtp_active: false,
             mtp_h_saved: 0,
+            prompt_len: 0,
+            prompt_mtp_kv_pos: 0,
+            has_prompt_ckpt: false,
             last_was_stream: false,
             last_had_tools: false,
         }
@@ -68,6 +74,9 @@ impl PrefixCache {
         self.tokens.clear();
         self.mtp_active = false;
         self.mtp_h_saved = 0;
+        self.prompt_len = 0;
+        self.prompt_mtp_kv_pos = 0;
+        self.has_prompt_ckpt = false;
         self.last_was_stream = false;
         self.last_had_tools = false;
     }
@@ -83,7 +92,15 @@ pub fn run_server(
     let enable_mtp_alloc = model.mtp.is_some() && cfg.mtp_draft > 0;
     let enable_snaps = enable_mtp_alloc || cfg.lookup_draft > 0;
     let max_batch = 480usize;
-    let mut state = BonsaiState::new(&hip, cfg.ctx_len, max_batch, enable_mtp_alloc, enable_snaps, cfg.fp32_ssm)?;
+    let mut state = BonsaiState::new(
+        &hip,
+        cfg.ctx_len,
+        max_batch,
+        enable_mtp_alloc,
+        enable_snaps,
+        cfg.fp32_ssm,
+        true,
+    )?;
     if let Ok((free, total)) = hip.mem_info() {
         let kv_layers = if enable_mtp_alloc { 17usize } else { 16usize };
         let kv_gb = (kv_layers * 2 * state.kv_stride * 4 * (256 + 16)) as f64 / 1e9;
@@ -1260,19 +1277,33 @@ where
     let mut spec_verify_calls: usize = 0;
     let mut spec_lookup_rounds: usize = 0;
 
-    // Check if we can reuse the in-place KV + GDN + MTP prefix cache (text-only continuation)
-    let can_reuse = encoded_img.is_none()
+    // Check if we can reuse the in-place KV + GDN + MTP prefix cache (text-only continuation):
+    //   1) Full match at `cache.tokens.len()` (prompt + previous assistant reply)
+    //   2) Prompt-end checkpoint match at `cache.prompt_len` (when a client re-serializes
+    //      assistant tool_calls / strips <think> / alters whitespace in the last reply,
+    //      restoring the 157 MB prefill-end GDN checkpoint preserves the entire prompt KV!)
+    let can_reuse_full = encoded_img.is_none()
         && !cache.tokens.is_empty()
         && prompt_tokens.len() > cache.tokens.len()
         && cache.tokens.len() == state.kv_pos
         && prompt_tokens[..cache.tokens.len()] == cache.tokens[..]
         && (active_mtp == 0 || (cache.mtp_active && state.mtp_kv_pos + cache.mtp_h_saved == state.kv_pos));
 
+    let can_reuse_prompt = !can_reuse_full
+        && encoded_img.is_none()
+        && cache.has_prompt_ckpt
+        && state.has_prompt_ckpt()
+        && cache.prompt_len > 0
+        && cache.prompt_len <= cache.tokens.len()
+        && prompt_tokens.len() > cache.prompt_len
+        && prompt_tokens[..cache.prompt_len] == cache.tokens[..cache.prompt_len]
+        && (active_mtp == 0 || (cache.mtp_active && cache.prompt_mtp_kv_pos + 1 == cache.prompt_len));
+
     let tp = Instant::now();
     let prefill_start: usize;
     let cached_count: usize;
 
-    if can_reuse {
+    if can_reuse_full {
         prefill_start = cache.tokens.len();
         cached_count = prefill_start;
         if active_mtp > 0 && cache.mtp_h_saved > 0 {
@@ -1302,7 +1333,44 @@ where
             )
             .map_err(|e| (500, e))?;
         }
+    } else if can_reuse_prompt {
+        prefill_start = cache.prompt_len;
+        cached_count = prefill_start;
+        state.restore_gdn_prompt_checkpoint(hip).map_err(|e| (500, e))?;
+        state.kv_pos = cache.prompt_len;
+        state.mtp_kv_pos = cache.prompt_mtp_kv_pos;
+        if active_mtp > 0 {
+            let p = cache.prompt_len as i32;
+            let catchup_tok = [prompt_tokens[cache.prompt_len]];
+            let catchup_pos = [[p, p, p]];
+            let h_prompt_ptr = state.mtp_h_prompt_saved.ptr();
+            forward_mtp_step(
+                hip,
+                model,
+                state,
+                Some(&catchup_tok),
+                h_prompt_ptr,
+                &catchup_pos,
+                false,
+                false,
+            )
+            .map_err(|e| (500, e))?;
+        }
     } else {
+        if encoded_img.is_none() && cache.tokens.len() >= 512 && prompt_tokens.len() >= 512 {
+            let common = cache
+                .tokens
+                .iter()
+                .zip(prompt_tokens.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            eprintln!(
+                "[server/cache] miss: matched {common}/{} cached tokens (prompt_ckpt={}, new_prompt={})",
+                cache.tokens.len(),
+                cache.prompt_len,
+                prompt_tokens.len()
+            );
+        }
         prefill_start = 0;
         cached_count = 0;
         cache.clear();
@@ -1448,6 +1516,27 @@ where
             N_EMBD * 4,
         )
         .map_err(|e| (500, e))?;
+    }
+
+    // Save prefill-end GDN + MTP checkpoint so subsequent turns still reuse the entire
+    // prefilled prompt KV even if the client re-renders assistant tool_calls or trims whitespace.
+    if encoded_img.is_none() && state.has_prompt_ckpt() {
+        state.save_gdn_prompt_checkpoint(hip).map_err(|e| (500, e))?;
+        if active_mtp > 0 {
+            hip.copy_d2d(
+                state.mtp_h_prompt_saved.ptr(),
+                state.mtp_h_saved.ptr(),
+                N_EMBD * 4,
+            )
+            .map_err(|e| (500, e))?;
+        }
+        cache.prompt_len = prompt_tokens.len();
+        cache.prompt_mtp_kv_pos = state.mtp_kv_pos;
+        cache.has_prompt_ckpt = true;
+    } else {
+        cache.prompt_len = 0;
+        cache.prompt_mtp_kv_pos = 0;
+        cache.has_prompt_ckpt = false;
     }
 
     let mut utf8_buf = Utf8StreamBuffer::new();
@@ -1710,12 +1799,12 @@ where
                 let mtp_kv_base = state.mtp_kv_pos;
                 let n_lead = pending_mtp_toks.len();
 
-                // Hybrid Prompt-Lookup + MTP drafting:
-                // Try high-confidence 4-gram/3-gram prompt lookup first (up to MAX_MTP_DRAFT=4 tokens).
-                // On hit, flush pending trunk states to blk.64 KV-only (~0.08 ms) instead of running
-                // 3x blk.64 full draft passes (~2.85 ms) and verify up to 4 copied tokens in one pass!
+                // Hybrid Prompt-Lookup + MTP drafting (greedy mode only):
+                // In greedy mode, exact 4-gram prompt lookup drafts up to 4 copied tokens in ~10 us
+                // with a ~0.08 ms KV-only blk.64 catch-up. At temp > 0, keep stochastic blk.64 MTP
+                // so Leviathan acceptance uses min(1, p/q) rather than deterministic p(d).
                 let avail_k = MAX_MTP_DRAFT.min(state.max_ctx.saturating_sub(state.kv_pos + 2));
-                let hybrid_drafts = if lookup_cooldown == 0 && avail_k >= 2 {
+                let hybrid_drafts = if greedy && lookup_cooldown == 0 && avail_k >= 2 {
                     draft_prompt_lookup_strong(&lookup_hist, next_tok, avail_k, 2, |t| {
                         tok.is_stop_token(t)
                     })
@@ -2114,12 +2203,17 @@ fn handle_chat_completions(
 
     // Protect the primary long-context KV + GDN + MTP prefix cache from short unrelated
     // background utility requests (e.g. chat UI title generation or follow-up suggestions)
-    // by routing them onto a lazy-allocated ctx=2048 side slot (~0.33 GB VRAM).
+    // by routing them onto a lazy-allocated ctx=2048 side slot (~0.47 GB VRAM).
     let matches_primary = encoded_img.is_none()
         && !cache.tokens.is_empty()
-        && prompt_tokens.len() > cache.tokens.len()
-        && cache.tokens.len() == state.kv_pos
-        && prompt_tokens[..cache.tokens.len()] == cache.tokens[..];
+        && ((prompt_tokens.len() > cache.tokens.len()
+            && cache.tokens.len() == state.kv_pos
+            && prompt_tokens[..cache.tokens.len()] == cache.tokens[..])
+            || (cache.has_prompt_ckpt
+                && cache.prompt_len > 0
+                && cache.prompt_len <= cache.tokens.len()
+                && prompt_tokens.len() > cache.prompt_len
+                && prompt_tokens[..cache.prompt_len] == cache.tokens[..cache.prompt_len]));
     let want_side_slot = encoded_img.is_none()
         && !matches_primary
         && prompt_tokens.len() <= 1536
@@ -2135,7 +2229,7 @@ fn handle_chat_completions(
                 .map(|(free, _)| free >= 550_000_000)
                 .unwrap_or(false);
             if has_vram {
-                match BonsaiState::new(hip, 2048, 256, false, false, cfg.fp32_ssm) {
+                match BonsaiState::new(hip, 2048, 256, false, false, cfg.fp32_ssm, false) {
                     Ok(s) => {
                         if let Ok((free, total)) = hip.mem_info() {
                             eprintln!(

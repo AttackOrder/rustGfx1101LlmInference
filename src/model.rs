@@ -106,6 +106,9 @@ pub struct BonsaiState {
     pub gdn_snap_conv: Vec<DeviceBuf>,
     pub gdn_snap_ssm: Vec<DeviceBuf>,
     pub gdn_snap_ssm_scales: Vec<DeviceBuf>,
+    pub gdn_prompt_conv: Vec<DeviceBuf>,
+    pub gdn_prompt_ssm: Vec<DeviceBuf>,
+    pub gdn_prompt_ssm_scales: Vec<DeviceBuf>,
 
     // Activation scratch
     pub x: DeviceBuf,
@@ -141,6 +144,7 @@ pub struct BonsaiState {
     pub mtp_x: DeviceBuf,
     pub mtp_h_out: DeviceBuf,
     pub mtp_h_saved: DeviceBuf, // [MAX_MTP_DRAFT+1, 5120] holds committed trunk h_nextn rows!
+    pub mtp_h_prompt_saved: DeviceBuf, // [1, 5120] holds prefill-end trunk h_nextn for prefix rollback
 
     // Cached HIP graphs for zero-launch-overhead decode & MTP/Lookup verify
     // [0] = <256, [1] = 256..4095 (16 splits), [2] = 4096..32767 (32 splits), [3] = >=32768 (64 splits)
@@ -352,6 +356,7 @@ impl BonsaiState {
         enable_mtp: bool,
         enable_gdn_snaps: bool,
         fp32_ssm: bool,
+        enable_prompt_ckpt: bool,
     ) -> Result<Self, String> {
         let kv_stride = if max_ctx % 256 == 0 { max_ctx + 17 } else { max_ctx };
         let kv_q8_bytes = kv_stride * N_HEAD_KV * HEAD_DIM; // 1 byte/elem int8
@@ -386,6 +391,10 @@ impl BonsaiState {
         let mut gdn_snap_conv = Vec::with_capacity(n_gdn);
         let mut gdn_snap_ssm = Vec::with_capacity(n_gdn);
         let mut gdn_snap_ssm_scales = Vec::with_capacity(if !fp32_ssm && alloc_snaps { n_gdn } else { 0 });
+        let mut gdn_prompt_conv = Vec::with_capacity(if enable_prompt_ckpt { n_gdn } else { 0 });
+        let mut gdn_prompt_ssm = Vec::with_capacity(if enable_prompt_ckpt { n_gdn } else { 0 });
+        let mut gdn_prompt_ssm_scales =
+            Vec::with_capacity(if !fp32_ssm && enable_prompt_ckpt { n_gdn } else { 0 });
         for _ in 0..n_gdn {
             gdn_conv_states.push(hip.alloc_zeroed(conv_bytes)?);
             gdn_ssm_states.push(hip.alloc_zeroed(ssm_bytes)?);
@@ -397,6 +406,13 @@ impl BonsaiState {
                 gdn_snap_ssm.push(hip.alloc(ssm_bytes * snap_slots)?);
                 if !fp32_ssm {
                     gdn_snap_ssm_scales.push(hip.alloc(ssm_scale_bytes * snap_slots)?);
+                }
+            }
+            if enable_prompt_ckpt {
+                gdn_prompt_conv.push(hip.alloc(conv_bytes)?);
+                gdn_prompt_ssm.push(hip.alloc(ssm_bytes)?);
+                if !fp32_ssm {
+                    gdn_prompt_ssm_scales.push(hip.alloc(ssm_scale_bytes)?);
                 }
             }
         }
@@ -424,6 +440,9 @@ impl BonsaiState {
             gdn_snap_conv,
             gdn_snap_ssm,
             gdn_snap_ssm_scales,
+            gdn_prompt_conv,
+            gdn_prompt_ssm,
+            gdn_prompt_ssm_scales,
             x: hip.alloc(mb * N_EMBD * 4)?,
             x_norm: hip.alloc(mb * N_EMBD * 4)?,
             x_rot_f16: hip.alloc(mb * N_EMBD * 2)?,
@@ -455,6 +474,7 @@ impl BonsaiState {
             mtp_x: hip.alloc(mtp_mb * N_EMBD * 4)?,
             mtp_h_out: hip.alloc(snap_slots * N_EMBD * 4)?,
             mtp_h_saved: hip.alloc(snap_slots * N_EMBD * 4)?,
+            mtp_h_prompt_saved: hip.alloc(N_EMBD * 4)?,
             graph_decode_m1_greedy: [None, None, None, None],
             graph_decode_m1_logits: [None, None, None, None],
             graph_verify_batch: std::array::from_fn(|_| [None, None, None, None]),
@@ -501,6 +521,53 @@ impl BonsaiState {
                 hip.copy_d2d(
                     self.gdn_ssm_scales[i].ptr(),
                     self.gdn_snap_ssm_scales[i].ptr_at(slot * ssm_scale_bytes),
+                    ssm_scale_bytes,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn has_prompt_ckpt(&self) -> bool {
+        !self.gdn_prompt_conv.is_empty()
+    }
+
+    pub fn save_gdn_prompt_checkpoint(&self, hip: &HipContext) -> Result<(), String> {
+        if self.gdn_prompt_conv.is_empty() {
+            return Ok(());
+        }
+        let conv_bytes = SSM_CONV_DIM * (SSM_CONV_K - 1) * 4;
+        let ssm_bytes = SSM_DT_RANK * SSM_STATE_SIZE * SSM_STATE_SIZE * if self.fp32_ssm { 4 } else { 2 };
+        let ssm_scale_bytes = SSM_DT_RANK * SSM_STATE_SIZE * 4;
+        for i in 0..48 {
+            hip.copy_d2d(self.gdn_prompt_conv[i].ptr(), self.gdn_conv_states[i].ptr(), conv_bytes)?;
+            hip.copy_d2d(self.gdn_prompt_ssm[i].ptr(), self.gdn_ssm_states[i].ptr(), ssm_bytes)?;
+            if !self.fp32_ssm {
+                hip.copy_d2d(
+                    self.gdn_prompt_ssm_scales[i].ptr(),
+                    self.gdn_ssm_scales[i].ptr(),
+                    ssm_scale_bytes,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restore_gdn_prompt_checkpoint(&self, hip: &HipContext) -> Result<(), String> {
+        if self.gdn_prompt_conv.is_empty() {
+            return Err("Prompt GDN checkpoint not allocated".to_string());
+        }
+        let conv_bytes = SSM_CONV_DIM * (SSM_CONV_K - 1) * 4;
+        let ssm_bytes = SSM_DT_RANK * SSM_STATE_SIZE * SSM_STATE_SIZE * if self.fp32_ssm { 4 } else { 2 };
+        let ssm_scale_bytes = SSM_DT_RANK * SSM_STATE_SIZE * 4;
+        for i in 0..48 {
+            hip.copy_d2d(self.gdn_conv_states[i].ptr(), self.gdn_prompt_conv[i].ptr(), conv_bytes)?;
+            hip.copy_d2d(self.gdn_ssm_states[i].ptr(), self.gdn_prompt_ssm[i].ptr(), ssm_bytes)?;
+            if !self.fp32_ssm {
+                hip.copy_d2d(
+                    self.gdn_ssm_scales[i].ptr(),
+                    self.gdn_prompt_ssm_scales[i].ptr(),
                     ssm_scale_bytes,
                 )?;
             }

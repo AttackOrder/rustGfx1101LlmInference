@@ -863,7 +863,7 @@ fn main() -> Result<(), String> {
             let kv_layers: u64 = if enable_mtp_alloc { 17 } else { 16 };
             let bytes_per_tok: u64 = kv_layers * 2 * 4 * (256 + 16); // Q8_0 K+V + FP16 scales
             let gdn_elem: u64 = if args.fp32_ssm { 4 } else { 2 };
-            let gdn_copies: u64 = if enable_snaps { 6 } else { 1 };
+            let gdn_copies: u64 = if enable_snaps { 7 } else { 2 }; // live + snaps + prompt checkpoint
             let gdn_bytes: u64 =
                 gdn_copies * (48 * 48 * 128 * 128 * gdn_elem + 48 * 10240 * 3 * 4);
             let scratch_bytes: u64 = 480_000_000;
@@ -988,6 +988,7 @@ fn main() -> Result<(), String> {
         active_mtp > 0,
         active_lookup > 0,
         args.fp32_ssm,
+        false,
     )?;
     if let Ok((free, total)) = hip.mem_info() {
         let kv_layers = if active_mtp > 0 { 17usize } else { 16usize };
@@ -1357,7 +1358,7 @@ fn main() -> Result<(), String> {
             let mtp_kv_base = state.mtp_kv_pos;
             let n_lead = pending_mtp_toks.len();
             let avail_k = MAX_MTP_DRAFT.min(args.ctx_len.saturating_sub(state.kv_pos + 2));
-            let hybrid_drafts = if lookup_cooldown == 0 && avail_k >= 2 {
+            let hybrid_drafts = if greedy && lookup_cooldown == 0 && avail_k >= 2 {
                 draft_prompt_lookup_strong(&lookup_hist, next_tok, avail_k, 2, |t| {
                     tok.is_stop_token(t)
                 })
