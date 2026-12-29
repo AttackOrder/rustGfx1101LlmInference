@@ -40,7 +40,7 @@ Back to [[Home]] | See also: [[System Overview]], [[Hybrid Attention & Gated Del
    - *(All 27 entries of `clip.vision.is_deepstack_layers` are `false` in this model, so no DeepStack branches exist.)*
 5. **Post-LayerNorm & 2×2 Spatial Merger**:
    - `v.post_ln` (`1152`) $\rightarrow$ reinterpret `[n_pos, 1152]` as `[n_vis_tokens, 4608]` $\rightarrow$ `mm.0` (`4608 -> 4608`, GELU) $\rightarrow$ `mm.2` (`4608 -> 5120`, BF16).
-6. **3D M-RoPE Injection into LLM**:
-   - Replaces `<|image_pad|>` between `<|vision_start|>` and `<|vision_end|>` with the `n_vis_tokens = grid_h * grid_w` GPU vectors via direct D2D copy into `state.x`.
-   - Assigns 3D M-RoPE coordinates `(p, p + ty, p + tx)` to each visual token, then advances text positions by `max(grid_h, grid_w)`.
-   - Multimodal turns bypass text-only prefix caching in `src/server.rs` (`encoded_img.is_none()` guard) so visual embeddings never alias text token IDs.
+6. **3D M-RoPE Injection into LLM (Multi-Image Supported)**:
+   - In `--serve` mode, supports multiple images in a single message or across multi-turn history: each `<|image_pad|>` between `<|vision_start|>` and `<|vision_end|>` is expanded in exact message order with its own `n_vis_tokens = grid_h * grid_w` GPU vectors via contiguous D2D copies from `encoded_imgs[img_idx].embd_gpu`.
+   - Assigns independent 3D M-RoPE coordinates `(p, p + ty, p + tx)` to each image's visual grid, then advances `cur_mrope_pos` by `max(grid_h, grid_w)`.
+   - Multimodal turns bypass text-only prefix caching in `src/server.rs` (`!has_images` guard) so visual embeddings never alias text token IDs.

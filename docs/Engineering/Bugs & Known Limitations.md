@@ -51,8 +51,8 @@ Back to [[Home]] | See also: [[Tradeoffs]], [[Design Decisions]]
 ### $O(L^2)$ BPE Merge Loop (`src/tokenizer.rs`)
 - `encode_ordinary` scans all adjacent symbol pairs on every merge iteration with `String` cloning — instant on normal text/code, slow on pathological single multi-kilobyte unspaced blobs (e.g. raw base64 text).
 
-### Single Still Image Only & Hardcoded Qwen3.5 Templates
-- Supports 1 still image per request (`--image` or `image_url`), not multi-image prompts or 2-frame video (`n_batch == 2`).
+### Still Images Only (No 2-Frame Video) & Hardcoded Qwen3.5 Templates
+- Supports multiple still images per request and across multi-turn chat history in `--serve` (`image_url` data URLs or file paths), and 1 image in one-shot CLI (`--image`), but not 2-frame video (`n_batch == 2`).
 - Does not interpret arbitrary GGUF Jinja2 templates; uses exact hardcoded Qwen3.5 chat + XML `<tool_call>` templates (`src/server.rs`).
 
 ### Windows + ROCm 7.x + `gfx1101` Lock-In

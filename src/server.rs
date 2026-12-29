@@ -577,14 +577,14 @@ struct OpenAiFunctionCall {
 
 struct RenderedChat {
     prompt_text: String,
-    image_source: Option<String>,
+    image_sources: Vec<String>,
     enable_thinking: bool,
 }
 
-fn extract_text_and_image(
+fn extract_text_and_images(
     content: &Value,
     allow_image: bool,
-    image_out: &mut Option<String>,
+    images_out: &mut Vec<String>,
 ) -> Result<String, String> {
     match content {
         Value::Null => Ok(String::new()),
@@ -597,15 +597,12 @@ fn extract_text_and_image(
                     if !allow_image {
                         return Err("System message cannot contain images".to_string());
                     }
-                    if image_out.is_some() {
-                        return Err("Only 1 image per request is currently supported by bonsai-gfx1101".to_string());
-                    }
                     let url = item
                         .get("image_url")
                         .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|u| u.as_str())))
                         .or_else(|| item.get("image").and_then(|v| v.as_str()))
                         .ok_or_else(|| "Missing image_url.url in content part".to_string())?;
-                    *image_out = Some(url.to_string());
+                    images_out.push(url.to_string());
                     out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
                 } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                     out.push_str(t);
@@ -638,7 +635,7 @@ fn render_qwen35_chat(
         ""
     };
 
-    let mut image_source: Option<String> = None;
+    let mut image_sources: Vec<String> = Vec::new();
 
     // Collect leading system / developer messages
     let mut sys_parts: Vec<String> = Vec::new();
@@ -646,7 +643,7 @@ fn render_qwen35_chat(
     while first_non_sys < messages.len()
         && (messages[first_non_sys].role == "system" || messages[first_non_sys].role == "developer")
     {
-        let txt = extract_text_and_image(&messages[first_non_sys].content, false, &mut image_source)?;
+        let txt = extract_text_and_images(&messages[first_non_sys].content, false, &mut image_sources)?;
         let trimmed = txt.trim();
         if !trimmed.is_empty() {
             sys_parts.push(trimmed.to_string());
@@ -712,7 +709,7 @@ fn render_qwen35_chat(
 
     let body_msgs = &messages[first_non_sys..];
     for (idx, msg) in body_msgs.iter().enumerate() {
-        let raw_content = extract_text_and_image(&msg.content, true, &mut image_source)?;
+        let raw_content = extract_text_and_images(&msg.content, true, &mut image_sources)?;
         let content = raw_content.trim();
         match msg.role.as_str() {
             "user" => {
@@ -811,7 +808,7 @@ fn render_qwen35_chat(
 
     Ok(RenderedChat {
         prompt_text: out,
-        image_source,
+        image_sources,
         enable_thinking,
     })
 }
@@ -1225,7 +1222,7 @@ fn run_generation<F>(
     state: &mut BonsaiState,
     cache: &mut PrefixCache,
     prompt_tokens: &[u32],
-    encoded_img: Option<&EncodedImage>,
+    encoded_imgs: &[EncodedImage],
     params: &GenParams,
     cfg: &ServerConfig,
     mut on_text: F,
@@ -1233,21 +1230,23 @@ fn run_generation<F>(
 where
     F: FnMut(&str) -> bool, // returns false if client disconnected
 {
-    // Expand vision tokens if an image is attached
+    let has_images = !encoded_imgs.is_empty();
+
+    // Expand vision tokens for all attached images in exact message order
     let mut prefill_positions: Vec<[i32; 3]> = Vec::new();
     let mut prefill_tokens: Vec<Option<u32>> = Vec::new();
-    let mut prefill_vis_idx: Vec<usize> = Vec::new();
+    let mut prefill_vis_idx: Vec<(usize, usize)> = Vec::new(); // (img_idx, vis_tok_idx)
     let mut cur_mrope_pos: i32 = 0;
-    let mut img_injected = false;
+    let mut next_img_idx: usize = 0;
 
     for &tid in prompt_tokens {
-        if tid == tok.image_pad_id && encoded_img.is_some() && !img_injected {
-            let img = encoded_img.unwrap();
+        if tid == tok.image_pad_id && next_img_idx < encoded_imgs.len() {
+            let img = &encoded_imgs[next_img_idx];
             let mut vidx = 0usize;
             for ty in 0..img.grid_h {
                 for tx in 0..img.grid_w {
                     prefill_tokens.push(None);
-                    prefill_vis_idx.push(vidx);
+                    prefill_vis_idx.push((next_img_idx, vidx));
                     prefill_positions.push([
                         cur_mrope_pos,
                         cur_mrope_pos + ty as i32,
@@ -1257,10 +1256,10 @@ where
                 }
             }
             cur_mrope_pos += img.grid_h.max(img.grid_w) as i32;
-            img_injected = true;
+            next_img_idx += 1;
         } else {
             prefill_tokens.push(Some(tid));
-            prefill_vis_idx.push(0);
+            prefill_vis_idx.push((0, 0));
             prefill_positions.push([cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]);
             cur_mrope_pos += 1;
         }
@@ -1307,7 +1306,7 @@ where
     //   2) Prompt-end checkpoint match at `cache.prompt_len` (when a client re-serializes
     //      assistant tool_calls / strips <think> / alters whitespace in the last reply,
     //      restoring the 157 MB prefill-end GDN checkpoint preserves the entire prompt KV!)
-    let can_reuse_full = encoded_img.is_none()
+    let can_reuse_full = !has_images
         && !cache.tokens.is_empty()
         && prompt_tokens.len() > cache.tokens.len()
         && cache.tokens.len() == state.kv_pos
@@ -1315,7 +1314,7 @@ where
         && (active_mtp == 0 || (cache.mtp_active && state.mtp_kv_pos + cache.mtp_h_saved == state.kv_pos));
 
     let can_reuse_prompt = !can_reuse_full
-        && encoded_img.is_none()
+        && !has_images
         && cache.has_prompt_ckpt
         && state.has_prompt_ckpt()
         && cache.prompt_len > 0
@@ -1382,7 +1381,7 @@ where
             .map_err(|e| (500, e))?;
         }
     } else {
-        if encoded_img.is_none() && cache.tokens.len() >= 512 && prompt_tokens.len() >= 512 {
+        if !has_images && cache.tokens.len() >= 512 && prompt_tokens.len() >= 512 {
             let common = cache
                 .tokens
                 .iter()
@@ -1418,7 +1417,6 @@ where
             hip.upload_async(tokens_dev, &toks_i32)?;
             launch_embed_tokens(hip, model, tokens_dev.ptr(), dst_ptr, count)?;
         } else {
-            let img = encoded_img.unwrap();
             let mut idx = 0usize;
             while idx < count {
                 if prefill_tokens[range_start + idx].is_some() {
@@ -1442,14 +1440,18 @@ where
                     )?;
                 } else {
                     let run_start = idx;
-                    let vis_start = prefill_vis_idx[range_start + idx];
-                    while idx < count && prefill_tokens[range_start + idx].is_none() {
+                    let (img_idx, vis_start) = prefill_vis_idx[range_start + idx];
+                    while idx < count
+                        && prefill_tokens[range_start + idx].is_none()
+                        && prefill_vis_idx[range_start + idx].0 == img_idx
+                        && prefill_vis_idx[range_start + idx].1 == vis_start + (idx - run_start)
+                    {
                         idx += 1;
                     }
                     let n_vis = idx - run_start;
                     hip.copy_d2d(
                         unsafe { (dst_ptr as *mut u8).add(run_start * N_EMBD * 4) as *mut _ },
-                        img.embd_gpu.ptr_at(vis_start * N_EMBD * 4),
+                        encoded_imgs[img_idx].embd_gpu.ptr_at(vis_start * N_EMBD * 4),
                         n_vis * N_EMBD * 4,
                     )?;
                 }
@@ -1503,7 +1505,7 @@ where
     }
 
     // Update prefix cache with prefilled text tokens
-    if encoded_img.is_none() {
+    if !has_images {
         cache.tokens.clear();
         cache.tokens.extend_from_slice(prompt_tokens);
         cache.mtp_active = active_mtp > 0;
@@ -1545,7 +1547,7 @@ where
 
     // Save prefill-end GDN + MTP checkpoint so subsequent turns still reuse the entire
     // prefilled prompt KV even if the client re-renders assistant tool_calls or trims whitespace.
-    if encoded_img.is_none() && state.has_prompt_ckpt() {
+    if !has_images && state.has_prompt_ckpt() {
         state.save_gdn_prompt_checkpoint(hip).map_err(|e| (500, e))?;
         if active_mtp > 0 {
             hip.copy_d2d(
@@ -1633,7 +1635,7 @@ where
                     cfg.use_graph,
                 )
                 .map_err(|e| (500, e))?;
-                if encoded_img.is_none() {
+                if !has_images {
                     cache.tokens.push(next_tok);
                 }
                 cur_mrope_pos += 1;
@@ -1670,7 +1672,7 @@ where
                         cfg.use_graph,
                     )
                     .map_err(|e| (500, e))?;
-                    if encoded_img.is_none() {
+                    if !has_images {
                         cache.tokens.push(next_tok);
                     }
                     lookup_hist.push(next_tok);
@@ -1802,7 +1804,7 @@ where
                         .finish_verify_gdn(hip, model, k_draft, n_commit, cfg.use_graph)
                         .map_err(|e| (500, e))?;
 
-                    if encoded_img.is_none() {
+                    if !has_images {
                         cache.tokens.push(next_tok);
                         for j in 0..n_commit {
                             cache.tokens.push(drafts[j]);
@@ -2085,7 +2087,7 @@ where
 
                 // Record committed trunk tokens & saved MTP hidden states (only actually emitted
                 // drafts so prefix cache stays aligned even on mid-batch max_tokens/stop cutoffs)
-                if encoded_img.is_none() {
+                if !has_images {
                     cache.tokens.push(next_tok);
                     for j in 0..n_commit {
                         cache.tokens.push(drafts[j]);
@@ -2205,20 +2207,19 @@ fn handle_chat_completions(
     )
     .map_err(|e| (400, e))?;
 
-    let encoded_img = if let Some(ref url) = rendered.image_source {
-        Some(
-            load_image_from_url(vision, hip, url, cfg.max_pixels)
-                .map_err(|e| (400, e))?,
-        )
-    } else {
-        None
-    };
+    let mut encoded_imgs: Vec<EncodedImage> = Vec::with_capacity(rendered.image_sources.len());
+    for url in &rendered.image_sources {
+        encoded_imgs.push(
+            load_image_from_url(vision, hip, url, cfg.max_pixels).map_err(|e| (400, e))?,
+        );
+    }
+    let has_images = !encoded_imgs.is_empty();
 
     let prompt_tokens = tok.encode(&rendered.prompt_text, true);
-    let extra_vis = encoded_img
-        .as_ref()
+    let extra_vis: usize = encoded_imgs
+        .iter()
         .map(|img| img.n_vis_tokens.saturating_sub(1))
-        .unwrap_or(0);
+        .sum();
     let est_prefill = prompt_tokens.len() + extra_vis;
     if est_prefill == 0 {
         return Err((400, "Prompt tokenized to 0 tokens".to_string()));
@@ -2253,7 +2254,7 @@ fn handle_chat_completions(
     // Protect the primary long-context KV + GDN + MTP prefix cache from short unrelated
     // background utility requests (e.g. chat UI title generation or follow-up suggestions)
     // by routing them onto a lazy-allocated ctx=2048 side slot (~0.47 GB VRAM).
-    let matches_primary = encoded_img.is_none()
+    let matches_primary = !has_images
         && !cache.tokens.is_empty()
         && ((prompt_tokens.len() > cache.tokens.len()
             && cache.tokens.len() == state.kv_pos
@@ -2263,7 +2264,7 @@ fn handle_chat_completions(
                 && cache.prompt_len <= cache.tokens.len()
                 && prompt_tokens.len() > cache.prompt_len
                 && prompt_tokens[..cache.prompt_len] == cache.tokens[..cache.prompt_len]));
-    let want_side_slot = encoded_img.is_none()
+    let want_side_slot = !has_images
         && !matches_primary
         && prompt_tokens.len() <= 1536
         && !has_tools
@@ -2316,7 +2317,7 @@ fn handle_chat_completions(
             active_state,
             active_cache,
             &prompt_tokens,
-            encoded_img.as_ref(),
+            &encoded_imgs,
             &params,
             cfg,
             |piece| {
@@ -2324,7 +2325,7 @@ fn handle_chat_completions(
                 true
             },
         )?;
-        if encoded_img.is_none() {
+        if !has_images {
             active_cache.last_was_stream = false;
             active_cache.last_had_tools = has_tools;
         }
@@ -2476,7 +2477,7 @@ fn handle_chat_completions(
         active_state,
         active_cache,
         &prompt_tokens,
-        encoded_img.as_ref(),
+        &encoded_imgs,
         &params,
         cfg,
         |piece| {
@@ -2690,7 +2691,7 @@ fn handle_chat_completions(
         let _ = write_sse_done(stream);
     }
 
-    if encoded_img.is_none() {
+    if !has_images {
         active_cache.last_was_stream = true;
         active_cache.last_had_tools = has_tools;
     }
@@ -2752,7 +2753,7 @@ fn handle_completions(
             state,
             cache,
             &prompt_tokens,
-            None,
+            &[],
             &params,
             cfg,
             |piece| {
@@ -2791,7 +2792,7 @@ fn handle_completions(
         state,
         cache,
         &prompt_tokens,
-        None,
+        &[],
         &params,
         cfg,
         |piece| {
