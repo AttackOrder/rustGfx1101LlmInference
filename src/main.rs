@@ -536,6 +536,178 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
         println!("  topk32_vocab_f32(3 rows: fast + LDS fallback + >1024 fallback) = EXACT BIT MATCH");
     }
 
+    // Test full_attn_flash_prefill_q8 (BK=32, 12-wave D-split=2) against exact CPU FP32 Q8_0 reference!
+    // Uses non-multiple-of-16 M=37 and non-multiple-of-32 kv_start=45 (kv_end=82) to test all edge tiles!
+    {
+        let m_fa = 37usize;
+        let kv_start = 45usize;
+        let kv_total = kv_start + m_fa;
+        let max_ctx_fa = 128usize;
+        let mut q_h = vec![0u16; m_fa * 24 * 256];
+        let mut q_f = vec![0.0f32; m_fa * 24 * 256];
+        for i in 0..q_h.len() {
+            let v = ((next_u32() % 2000) as f32 - 1000.0) * 0.002 * 0.0625;
+            let vh = f16::from_f32(v);
+            q_h[i] = vh.to_bits();
+            q_f[i] = vh.to_f32();
+        }
+        let mut k_q8 = vec![0i8; 4 * max_ctx_fa * 256];
+        let mut k_sc = vec![0u16; 4 * max_ctx_fa * 8];
+        let mut v_q8 = vec![0i8; 4 * max_ctx_fa * 256];
+        let mut v_sc = vec![0u16; 4 * max_ctx_fa * 8];
+        for kvh in 0..4usize {
+            for t in 0..kv_total {
+                let hpos = kvh * max_ctx_fa + t;
+                for b in 0..8usize {
+                    let ks = f16::from_f32(0.01 + (next_u32() % 50) as f32 * 0.0005);
+                    let vs = f16::from_f32(0.01 + (next_u32() % 50) as f32 * 0.0005);
+                    k_sc[hpos * 8 + b] = ks.to_bits();
+                    v_sc[hpos * 8 + b] = vs.to_bits();
+                    for j in 0..32usize {
+                        k_q8[hpos * 256 + b * 32 + j] = ((next_u32() % 255) as i32 - 127) as i8;
+                        v_q8[hpos * 256 + b * 32 + j] = ((next_u32() % 255) as i32 - 127) as i8;
+                    }
+                }
+            }
+        }
+        let q_dev = hip.alloc(q_h.len() * 2)?;
+        let kq_dev = hip.alloc(k_q8.len())?;
+        let ks_dev = hip.alloc(k_sc.len() * 2)?;
+        let vq_dev = hip.alloc(v_q8.len())?;
+        let vs_dev = hip.alloc(v_sc.len() * 2)?;
+        let out_fa_dev = hip.alloc_zeroed(m_fa * 24 * 256 * 4)?;
+        let kvp_dev = hip.alloc(16)?;
+        hip.upload(&q_dev, &q_h)?;
+        hip.upload(&kq_dev, &k_q8)?;
+        hip.upload(&ks_dev, &k_sc)?;
+        hip.upload(&vq_dev, &v_q8)?;
+        hip.upload(&vs_dev, &v_sc)?;
+        hip.upload(&kvp_dev, &[kv_start as i32])?;
+
+        let mut q_p = q_dev.ptr();
+        let mut kc_p = kq_dev.ptr();
+        let mut ks_p = ks_dev.ptr();
+        let mut vc_p = vq_dev.ptr();
+        let mut vs_p = vs_dev.ptr();
+        let mut o_p = out_fa_dev.ptr();
+        let mut kvp_p = kvp_dev.ptr();
+        let mut mi = m_fa as i32;
+        let mut mc = max_ctx_fa as i32;
+        let mut args = [
+            arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p),
+            arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut o_p),
+            arg_ptr(&mut kvp_p), arg_ptr(&mut mi), arg_ptr(&mut mc),
+        ];
+        hip.launch(
+            hip.kernel("full_attn_flash_prefill_q8"),
+            (((m_fa + 31) / 32) as u32, 4, 1),
+            (384, 1, 1),
+            0,
+            &mut args,
+        )?;
+        let mut out_gpu = vec![0.0f32; m_fa * 24 * 256];
+        hip.download(&mut out_gpu, &out_fa_dev)?;
+
+        let mut max_err = 0.0f32;
+        let mut max_err_f16p = 0.0f32;
+        for m_i in 0..m_fa {
+            let causal_end = kv_start + m_i + 1;
+            for qh in 0..24usize {
+                let kvh = qh / 6;
+                let mut scores = vec![0.0f32; causal_end];
+                let mut smax = f32::NEG_INFINITY;
+                for t in 0..causal_end {
+                    let hpos = kvh * max_ctx_fa + t;
+                    let mut dot = 0.0f32;
+                    for d in 0..256usize {
+                        let kf = (k_q8[hpos * 256 + d] as f32) * f16::from_bits(k_sc[hpos * 8 + d / 32]).to_f32();
+                        dot += q_f[(m_i * 24 + qh) * 256 + d] * kf;
+                    }
+                    scores[t] = dot;
+                    if dot > smax { smax = dot; }
+                }
+                let mut lsum = 0.0f32;
+                let mut o_ref = [0.0f32; 256];
+                let mut o_ref_f16p = [0.0f32; 256];
+                for t in 0..causal_end {
+                    let p = (scores[t] - smax).exp();
+                    let p16 = f16::from_f32(p).to_f32();
+                    lsum += p;
+                    let hpos = kvh * max_ctx_fa + t;
+                    for d in 0..256usize {
+                        let vf = (v_q8[hpos * 256 + d] as f32) * f16::from_bits(v_sc[hpos * 8 + d / 32]).to_f32();
+                        o_ref[d] += p * vf;
+                        o_ref_f16p[d] += p16 * vf;
+                    }
+                }
+                for d in 0..256usize {
+                    let r = o_ref[d] / lsum;
+                    let r16 = o_ref_f16p[d] / lsum;
+                    let g = out_gpu[(m_i * 24 + qh) * 256 + d];
+                    let e = (g - r).abs();
+                    let e16 = (g - r16).abs();
+                    if e > max_err { max_err = e; }
+                    if e16 > max_err_f16p { max_err_f16p = e16; }
+                }
+            }
+        }
+        println!("  full_attn_flash_prefill_q8(M=37, kv=45..82) max_abs_err = {max_err:.2e} (vs f16-P ref: {max_err_f16p:.2e})");
+        assert!(max_err < 5e-3 && max_err_f16p < 4e-3, "full_attn_flash_prefill_q8 failed: max_abs_err={max_err}, f16p={max_err_f16p}");
+    }
+
+    // Test q4_0_gemm_wmma (M=72, K=128, N=144) against exact CPU Q4_0 reference
+    {
+        let k_q4 = 128usize;
+        let n_q4 = 144usize;
+        let m_q4 = 72usize;
+        let nb_q4 = k_q4 / 32;
+        let mut qs_u8 = vec![0u8; n_q4 * nb_q4 * 16];
+        let mut sc_u16 = vec![0u16; n_q4 * nb_q4];
+        let mut w_q4_f32 = vec![0.0f32; n_q4 * k_q4];
+        for r in 0..n_q4 {
+            for b in 0..nb_q4 {
+                let d = f16::from_f32(0.02 + (next_u32() % 50) as f32 * 0.002);
+                sc_u16[r * nb_q4 + b] = d.to_bits();
+                let df = d.to_f32();
+                for j in 0..16 {
+                    let lo = (next_u32() % 16) as u8;
+                    let hi = (next_u32() % 16) as u8;
+                    qs_u8[(r * nb_q4 + b) * 16 + j] = lo | (hi << 4);
+                    w_q4_f32[r * k_q4 + b * 32 + j] = (lo as i32 - 8) as f32 * df;
+                    w_q4_f32[r * k_q4 + b * 32 + 16 + j] = (hi as i32 - 8) as f32 * df;
+                }
+            }
+        }
+        let mut x_q4 = vec![0.0f32; m_q4 * k_q4];
+        for v in &mut x_q4 {
+            *v = f16::from_f32(((next_u32() % 200) as f32 - 100.0) * 0.01).to_f32();
+        }
+        let qs_dev = hip.alloc(qs_u8.len())?;
+        let sc_dev = hip.alloc(sc_u16.len() * 2)?;
+        let x_dev = hip.alloc(x_q4.len() * 4)?;
+        let o_dev = hip.alloc_zeroed(m_q4 * n_q4 * 4)?;
+        hip.upload(&qs_dev, &qs_u8)?;
+        hip.upload(&sc_dev, &sc_u16)?;
+        hip.upload(&x_dev, &x_q4)?;
+        let w_gpu = crate::repack::Q4GpuMatrix { qs: qs_dev, scales: sc_dev, k: k_q4, n: n_q4 };
+        crate::model::launch_q4_matmul(hip, &w_gpu, x_dev.ptr(), ptr::null_mut(), o_dev.ptr(), m_q4)?;
+        let mut o_gpu = vec![0.0f32; m_q4 * n_q4];
+        hip.download(&mut o_gpu, &o_dev)?;
+        let mut max_err = 0.0f32;
+        for mi in 0..m_q4 {
+            for ni in 0..n_q4 {
+                let mut acc = 0.0f32;
+                for ki in 0..k_q4 {
+                    acc += x_q4[mi * k_q4 + ki] * w_q4_f32[ni * k_q4 + ki];
+                }
+                let e = (o_gpu[mi * n_q4 + ni] - acc).abs();
+                if e > max_err { max_err = e; }
+            }
+        }
+        println!("  q4_0_gemm_wmma(M=72, K=128, N=144) max_abs_err = {max_err:.2e}");
+        assert!(max_err < 1e-4, "q4_0_gemm_wmma failed: max_abs_err={max_err}");
+    }
+
     println!("[self-test] ALL gfx1101 KERNEL CHECKS PASSED!");
     Ok(())
 }
@@ -818,13 +990,13 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
     let v_q8 = hip.alloc_zeroed(max_ctx * 4 * 256)?;
     let v_sc = hip.alloc_zeroed(max_ctx * 4 * 8 * 2)?;
 
-    // Profile Q8_0 WMMA FlashAttention-2 Prefill (16 Full-Attn Layers, M=240 [60 blk], M=256 [64 blk], M=480 [120 blk])
+    // Profile Q8_0 WMMA FlashAttention-2 Prefill (16 Full-Attn Layers, M=480 [60 blk], M=960 [120 blk])
     println!("\n[profile] Q8_0 FlashAttention-2 Prefill (16 Full-Attn Layers):");
-    let q_pre = hip.alloc_zeroed(480 * 24 * 256 * 2)?;
-    let out_pre = hip.alloc_zeroed(480 * 24 * 256 * 4)?;
+    let q_pre = hip.alloc_zeroed(960 * 24 * 256 * 2)?;
+    let out_pre = hip.alloc_zeroed(960 * 24 * 256 * 4)?;
     hip.sync()?;
-    for &m_chunk in &[240usize, 256, 480] {
-        for &kv_start in &[16384usize, 32768, 65280] {
+    for &m_chunk in &[480usize, 960] {
+        for &kv_start in &[16384usize, 32768, 65280, 98304] {
             let kvp = [kv_start as i32];
             hip.upload(&kv_pos_dev, &kvp)?;
             hip.sync()?;
@@ -837,17 +1009,17 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             let mut kvp_p = kv_pos_dev.ptr();
             let mut mi = m_chunk as i32;
             let mut max_ctx_i32 = max_ctx as i32;
-            let gy = ((m_chunk + 15) / 16) as u32;
+            let gx = ((m_chunk + 31) / 32) as u32;
             for _ in 0..2 {
                 let mut a = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut out_p), arg_ptr(&mut kvp_p), arg_ptr(&mut mi), arg_ptr(&mut max_ctx_i32)];
-                hip.launch(hip.kernel("full_attn_flash_prefill_q8"), (4, gy, 1), (192, 1, 1), 0, &mut a)?;
+                hip.launch(hip.kernel("full_attn_flash_prefill_q8"), (gx, 4, 1), (384, 1, 1), 0, &mut a)?;
             }
             hip.sync()?;
             let iters = 10;
             let t0 = Instant::now();
             for _ in 0..iters {
                 let mut a = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut out_p), arg_ptr(&mut kvp_p), arg_ptr(&mut mi), arg_ptr(&mut max_ctx_i32)];
-                hip.launch(hip.kernel("full_attn_flash_prefill_q8"), (4, gy, 1), (192, 1, 1), 0, &mut a)?;
+                hip.launch(hip.kernel("full_attn_flash_prefill_q8"), (gx, 4, 1), (384, 1, 1), 0, &mut a)?;
             }
             hip.sync()?;
             let ms_1l = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
@@ -856,9 +1028,52 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             let tflops = flops_1l / (ms_1l * 1e9);
             println!(
                 "  M={m_chunk:3} ({:3} blk) kv_start={kv_start:5}: {ms_1l:6.2} ms/layer | x16 = {ms_16l:6.1} ms/chunk ({:.2} ms/tok) | {tflops:5.2} TFLOPS",
-                4 * gy,
+                4 * gx,
                 ms_16l / (m_chunk as f64)
             );
+        }
+    }
+
+    // Profile FP32 GDN prefill (48L) + MTP blk.64 Q4_0 catch-up (eh_proj + kv_proj) at M=480
+    println!("\n[profile] FP32 GDN Prefill (48L) & MTP Q4_0 Prompt Catch-Up (M=480):");
+    {
+        let ssm_f32 = hip.alloc_zeroed(48 * 128 * 128 * 4)?;
+        let mut mi = 480i32;
+        for _ in 0..3 {
+            let mut p0 = out_qkv.ptr(); let mut p1 = out_ab.ptr(); let mut p2 = dt_bias.ptr(); let mut p3 = ssm_a.ptr();
+            let mut p4 = ssm_f32.ptr(); let mut p6 = gdn_out.ptr();
+            let mut args = [arg_ptr(&mut p0), arg_ptr(&mut p1), arg_ptr(&mut p2), arg_ptr(&mut p3), arg_ptr(&mut p4), arg_ptr(&mut p6), arg_ptr(&mut mi)];
+            hip.launch(hip.kernel("gated_delta_net_prefill_f32"), (48, 8, 1), (128, 1, 1), 0, &mut args)?;
+        }
+        hip.sync()?;
+        let t0 = Instant::now();
+        for _ in 0..15 {
+            let mut p0 = out_qkv.ptr(); let mut p1 = out_ab.ptr(); let mut p2 = dt_bias.ptr(); let mut p3 = ssm_a.ptr();
+            let mut p4 = ssm_f32.ptr(); let mut p6 = gdn_out.ptr();
+            let mut args = [arg_ptr(&mut p0), arg_ptr(&mut p1), arg_ptr(&mut p2), arg_ptr(&mut p3), arg_ptr(&mut p4), arg_ptr(&mut p6), arg_ptr(&mut mi)];
+            hip.launch(hip.kernel("gated_delta_net_prefill_f32"), (48, 8, 1), (128, 1, 1), 0, &mut args)?;
+        }
+        hip.sync()?;
+        let us_gdn_f32 = t0.elapsed().as_secs_f64() * 1e6 / 15.0;
+        println!("  gated_delta_net_prefill_f32 (M=480): {us_gdn_f32:7.1} us/layer | x48 = {:.2} ms/chunk", us_gdn_f32 * 48.0 / 1000.0);
+
+        for (label, k, n) in [("MTP eh_proj (10240->5120)", 10240usize, 5120usize), ("MTP kv_proj (5120->2048) ", 5120, 2048)] {
+            let q4_qs = hip.alloc_zeroed(n * (k / 32) * 16)?;
+            let q4_sc = hip.alloc_zeroed(n * (k / 32) * 2)?;
+            let q4_x = hip.alloc_zeroed(480 * k * 4)?;
+            let q4_o = hip.alloc_zeroed(480 * n * 4)?;
+            let w_q4 = crate::repack::Q4GpuMatrix { qs: q4_qs, scales: q4_sc, k, n };
+            for _ in 0..3 {
+                crate::model::launch_q4_matmul(hip, &w_q4, q4_x.ptr(), ptr::null_mut(), q4_o.ptr(), 480)?;
+            }
+            hip.sync()?;
+            let t1 = Instant::now();
+            for _ in 0..10 {
+                crate::model::launch_q4_matmul(hip, &w_q4, q4_x.ptr(), ptr::null_mut(), q4_o.ptr(), 480)?;
+            }
+            hip.sync()?;
+            let ms_q4 = t1.elapsed().as_secs_f64() * 1e3 / 10.0;
+            println!("  {label} M=480: {ms_q4:6.2} ms/chunk");
         }
     }
     Ok(())

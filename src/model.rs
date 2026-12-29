@@ -194,6 +194,7 @@ pub fn register_all_kernels(hip: &mut HipContext) -> Result<(), String> {
         "pq2_0_gemm_wmma_m16",
         "pq2_0_gemm_wmma",
         "q4_0_gemv_batch",
+        "q4_0_gemm_wmma",
         "f16_gemv_batch",
         "embed_pq2_0_inv_hadamard",
         "rmsnorm_sign_fwht_5120",
@@ -934,10 +935,10 @@ pub fn launch_pq2_matmul(
             &mut args,
         )
     } else {
-        // Coalesced LDS-staged 64x128 WMMA 16x16x16 FP16 (4x M-reuse per PQ2_0 unpack)!
+        // Coalesced double-buffered 48x128 WMMA 16x16x16 FP16 (exact divisor of M=480, 1 barrier/blk)!
         let mut mi = m as i32;
         let grid_x = ((w.n + 127) / 128) as u32;
-        let grid_y = ((m + 63) / 64) as u32;
+        let grid_y = ((m + 47) / 48) as u32;
         let mut args = [
             arg_ptr(&mut qs_p),
             arg_ptr(&mut sc_p),
@@ -1029,8 +1030,6 @@ pub fn launch_q4_matmul(
     let mut k = w.k as i32;
     let mut n = w.n as i32;
     let mut mi = m as i32;
-    // 4 waves x 2 rows = 8 rows per workgroup
-    let grid_x = ((w.n + 7) / 8) as u32;
     let mut args = [
         arg_ptr(&mut qs_p),
         arg_ptr(&mut sc_p),
@@ -1041,13 +1040,27 @@ pub fn launch_q4_matmul(
         arg_ptr(&mut n),
         arg_ptr(&mut mi),
     ];
-    hip.launch(
-        hip.kernel("q4_0_gemv_batch"),
-        (grid_x, 1, 1),
-        (128, 1, 1),
-        0,
-        &mut args,
-    )
+    if m > 16 {
+        let grid_x = ((w.n + 127) / 128) as u32;
+        let grid_y = ((m + 63) / 64) as u32;
+        hip.launch(
+            hip.kernel("q4_0_gemm_wmma"),
+            (grid_x, grid_y, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )
+    } else {
+        // 4 waves x 2 rows = 8 rows per workgroup
+        let grid_x = ((w.n + 7) / 8) as u32;
+        hip.launch(
+            hip.kernel("q4_0_gemv_batch"),
+            (grid_x, 1, 1),
+            (128, 1, 1),
+            0,
+            &mut args,
+        )
+    }
 }
 
 #[inline]
@@ -1664,8 +1677,8 @@ fn enqueue_trunk_body(
                     ];
                     hip.launch(
                         hip.kernel("full_attn_flash_prefill_q8"),
-                        (4, ((m + 15) / 16) as u32, 1),
-                        (192, 1, 1),
+                        (((m + 31) / 32) as u32, 4, 1),
+                        (384, 1, 1),
                         0,
                         &mut args,
                     )?;

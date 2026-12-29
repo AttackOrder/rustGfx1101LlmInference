@@ -46,7 +46,7 @@ PROMPT_OVERHEAD_TOKENS = 80
 SERVER_LOG_RE = re.compile(
     r"\[server/chat[^\]]*\]\s+"
     r"prompt=(\d+)\s+\(cached=(\d+),\s+new=(\d+)\s+in\s+([\d.]+)ms\s+/\s+([\d.]+)\s+tok/s\)\s+\|\s+"
-    r"gen=(\d+)\s+in\s+([\d.]+)s\s+\(([\d.]+)\s+tok/s\)\s+\|\s+finish=(\S+)"
+    r"gen=(\d+)\s+in\s+([\d.]+)s\s+\(([\d.]+)\s+tok/s\)(?:\s+\|\s+[^|]+)*\s+\|\s+finish=(\S+)"
 )
 
 
