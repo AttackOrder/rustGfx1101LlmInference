@@ -86,6 +86,8 @@ fn parse_args() -> CliArgs {
     };
 
     let args: Vec<String> = std::env::args().collect();
+    let mut explicit_serve = false;
+    let mut explicit_cli = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -104,6 +106,7 @@ fn parse_args() -> CliArgs {
             "--image" => {
                 i += 1;
                 cfg.image_path = Some(args[i].clone());
+                explicit_cli = true;
                 if cfg.mmproj_path.is_none() {
                     cfg.mmproj_path = Some(
                         "Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf".to_string(),
@@ -113,10 +116,12 @@ fn parse_args() -> CliArgs {
             "-p" | "--prompt" => {
                 i += 1;
                 cfg.prompt = args[i].clone();
+                explicit_cli = true;
             }
             "--system" => {
                 i += 1;
                 cfg.system = Some(args[i].clone());
+                explicit_cli = true;
             }
             "-n" | "--max-tokens" => {
                 i += 1;
@@ -184,6 +189,7 @@ fn parse_args() -> CliArgs {
             }
             "--raw" => {
                 cfg.raw_prompt = true;
+                explicit_cli = true;
             }
             "--self-test" => {
                 cfg.self_test = true;
@@ -193,12 +199,18 @@ fn parse_args() -> CliArgs {
             }
             "--bench" => {
                 cfg.bench = true;
+                explicit_cli = true;
+            }
+            "--cli" | "--no-serve" => {
+                explicit_cli = true;
+                cfg.serve_addr = None;
             }
             "--max-pixels" => {
                 i += 1;
                 cfg.max_pixels = args[i].parse().expect("invalid --max-pixels");
             }
             "--serve" => {
+                explicit_serve = true;
                 if i + 1 < args.len() && !args[i + 1].starts_with('-') {
                     i += 1;
                     cfg.serve_addr = Some(args[i].clone());
@@ -207,6 +219,7 @@ fn parse_args() -> CliArgs {
                 }
             }
             "--port" => {
+                explicit_serve = true;
                 i += 1;
                 let port = &args[i];
                 let host = cfg
@@ -217,6 +230,7 @@ fn parse_args() -> CliArgs {
                 cfg.serve_addr = Some(format!("{host}:{port}"));
             }
             "--host" => {
+                explicit_serve = true;
                 i += 1;
                 let host = &args[i];
                 let port = cfg
@@ -229,13 +243,15 @@ fn parse_args() -> CliArgs {
             "-h" | "--help" => {
                 println!(
                     "bonsai-gfx1101 — gfx1101-native Rust engine for Ternary-Bonsai-2.5-27B (PQ2_0 + MTP + mmproj BF16)\n\
+                     Default (no CLI prompt flags): --model Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 --mtp 3\n\
                      Options:\n\
-                     \t-m, --model <path>       PQ2_0 GGUF path\n\
-                     \t--mmproj <path>          mmproj BF16 GGUF path (auto-loaded by --serve if present)\n\
-                     \t--no-vision              Disable vision encoder auto-loading in --serve mode\n\
-                     \t--image <path>           Input image (enables vision encoder)\n\
-                     \t-p, --prompt <text>      User prompt\n\
-                     \t--system <text>          System prompt\n\
+                     \t-m, --model <path>       PQ2_0 GGUF path (default: Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf)\n\
+                     \t--mmproj <path>          mmproj BF16 GGUF path (auto-loaded by server if present)\n\
+                     \t--no-vision              Disable vision encoder auto-loading in server mode\n\
+                     \t--image <path>           Input image (enables vision encoder, switches to one-shot CLI mode)\n\
+                     \t-p, --prompt <text>      User prompt (switches to one-shot CLI mode)\n\
+                     \t--system <text>          System prompt (switches to one-shot CLI mode)\n\
+                     \t--cli, --no-serve        Run one-shot CLI mode instead of starting the HTTP server\n\
                      \t-n, --max-tokens <N>     Tokens to generate (default: 256 CLI, 2048 server)\n\
                      \t-c, --ctx-len <N>        KV cache capacity (default: 4096 CLI, auto up to 131072 in server leaving >=1.5 GiB free in Task Manager)\n\
                      \t--temp <F>               Temperature (0 = greedy, default: 0.0)\n\
@@ -246,13 +262,13 @@ fn parse_args() -> CliArgs {
                      \t--fp32-ssm               Use lossless FP32 GDN SSM state (default)\n\
                      \t--fp16-ssm               Opt-in to factorized FP16 (S=c*U) GDN SSM state (alias: --fp16-ssdm)\n\
                      \t--think                  Enable <think> reasoning block\n\
-                     \t--raw                    Send prompt verbatim without chat template\n\
-                     \t--serve [HOST:PORT]      Start OpenAI-compatible HTTP server (default: 127.0.0.1:8080)\n\
+                     \t--raw                    Send prompt verbatim without chat template (CLI mode)\n\
+                     \t--serve [HOST:PORT]      Start OpenAI-compatible HTTP server (default mode: 127.0.0.1:8080)\n\
                      \t--host <ADDR>            HTTP server bind host (implies --serve)\n\
                      \t--port <PORT>            HTTP server bind port (implies --serve)\n\
                      \t--self-test              Run GPU kernel math verification tests\n\
                      \t--profile                Microbenchmark PQ2_0/BF16 kernels on gfx1101\n\
-                     \t--bench                  Print detailed prefill/decode/MTP timings"
+                     \t--bench                  Print detailed prefill/decode/MTP timings (CLI mode)"
                 );
                 std::process::exit(0);
             }
@@ -262,6 +278,9 @@ fn parse_args() -> CliArgs {
             }
         }
         i += 1;
+    }
+    if !explicit_serve && !explicit_cli && !cfg.self_test && !cfg.profile {
+        cfg.serve_addr = Some("127.0.0.1:8080".to_string());
     }
     cfg
 }
