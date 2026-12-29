@@ -1,228 +1,30 @@
 {
-  "nodes": [
-    {
-      "id": "a100000000000001",
-      "type": "group",
-      "x": 0,
-      "y": 0,
-      "width": 420,
-      "height": 820,
-      "label": "Load & Preprocessing",
-      "color": "4"
-    },
-    {
-      "id": "a100000000000002",
-      "type": "group",
-      "x": 480,
-      "y": 0,
-      "width": 920,
-      "height": 820,
-      "label": "gfx1101 GPU Compute Engine",
-      "color": "6"
-    },
-    {
-      "id": "a100000000000003",
-      "type": "group",
-      "x": 0,
-      "y": 900,
-      "width": 1400,
-      "height": 360,
-      "label": "Engineering Analysis & Verification",
-      "color": "2"
-    },
-    {
-      "id": "b200000000000001",
-      "type": "text",
-      "x": 0,
-      "y": -180,
-      "width": 1400,
-      "height": 120,
-      "color": "5",
-      "text": "# bonsai-gfx1101 Architecture Map\n\nSingle-model Rust + AOT HIP (`gfx1101` / RDNA 3) inference engine for `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf` + `mmproj-BF16.gguf`.\n**RX 7800 XT (ROCm 7.2):** `60.07 tok/s` single-token decode · `107.00 tok/s` code (`--mtp 3`) · `117.98 tok/s` vision+text (`--mtp 3`)."
-    },
-    {
-      "id": "b200000000000002",
-      "type": "text",
-      "x": 40,
-      "y": 60,
-      "width": 340,
-      "height": 180,
-      "text": "### Host Pipeline (Rust)\n- Zero-copy `mmap` GGUF v3 reader (`gguf.rs`)\n- Embedded Qwen3.5 byte-level BPE (`tokenizer.rs`)\n- Dynamic `amdhip64_7.dll` FFI (`hip.rs`)\n- Image resize + bicubic/bilinear patch prep (`vision.rs`)"
-    },
-    {
-      "id": "c300000000000001",
-      "type": "file",
-      "x": 40,
-      "y": 280,
-      "width": 340,
-      "height": 220,
-      "file": "Architecture/System Overview.md"
-    },
-    {
-      "id": "c300000000000002",
-      "type": "file",
-      "x": 40,
-      "y": 540,
-      "width": 340,
-      "height": 240,
-      "file": "Architecture/Vision Encoder (mmproj-BF16).md"
-    },
-    {
-      "id": "b200000000000003",
-      "type": "text",
-      "x": 520,
-      "y": 60,
-      "width": 840,
-      "height": 140,
-      "text": "### AOT HSACO Kernel Suite (`kernels/kernels.hip` -> `gfx1101`)\nCompiled by `build.rs` into an embedded Wave32 HSACO binary with **zero scratch spills**: tile-major `PQ2_0` weights, `0x64006400` FP16 bit-trick dequant, in-register FWHT-1024, `1x2` 8-wave FP16 WMMA, and HIP Graph replay via `kv_pos_dev`."
-    },
-    {
-      "id": "c300000000000003",
-      "type": "file",
-      "x": 520,
-      "y": 240,
-      "width": 390,
-      "height": 250,
-      "file": "Architecture/PQ2_0 Quantization & Tile Layout.md"
-    },
-    {
-      "id": "c300000000000004",
-      "type": "file",
-      "x": 970,
-      "y": 240,
-      "width": 390,
-      "height": 250,
-      "file": "Architecture/Hadamard & Fused Kernels.md"
-    },
-    {
-      "id": "c300000000000005",
-      "type": "file",
-      "x": 520,
-      "y": 530,
-      "width": 390,
-      "height": 250,
-      "file": "Architecture/Hybrid Attention & Gated DeltaNet.md"
-    },
-    {
-      "id": "c300000000000006",
-      "type": "file",
-      "x": 970,
-      "y": 530,
-      "width": 390,
-      "height": 250,
-      "file": "Architecture/MTP Speculative Decoding & HIP Graphs.md"
-    },
-    {
-      "id": "c300000000000007",
-      "type": "file",
-      "x": 40,
-      "y": 960,
-      "width": 300,
-      "height": 260,
-      "file": "Engineering/Design Decisions.md"
-    },
-    {
-      "id": "c300000000000008",
-      "type": "file",
-      "x": 380,
-      "y": 960,
-      "width": 300,
-      "height": 260,
-      "file": "Engineering/Tradeoffs.md"
-    },
-    {
-      "id": "c300000000000009",
-      "type": "file",
-      "x": 720,
-      "y": 960,
-      "width": 300,
-      "height": 260,
-      "color": "1",
-      "file": "Engineering/Bugs & Known Limitations.md"
-    },
-    {
-      "id": "c30000000000000a",
-      "type": "file",
-      "x": 1060,
-      "y": 960,
-      "width": 300,
-      "height": 260,
-      "color": "4",
-      "file": "Engineering/Benchmarks & Profiling History.md"
-    }
-  ],
-  "edges": [
-    {
-      "id": "e400000000000001",
-      "fromNode": "c300000000000001",
-      "fromSide": "right",
-      "toNode": "c300000000000003",
-      "toSide": "left",
-      "toEnd": "arrow",
-      "label": "tile-major upload"
-    },
-    {
-      "id": "e400000000000002",
-      "fromNode": "c300000000000002",
-      "fromSide": "right",
-      "toNode": "c300000000000005",
-      "toSide": "left",
-      "toEnd": "arrow",
-      "label": "5120-d tokens + 3D M-RoPE"
-    },
-    {
-      "id": "e400000000000003",
-      "fromNode": "c300000000000003",
-      "fromSide": "right",
-      "toNode": "c300000000000004",
-      "toSide": "left",
-      "toEnd": "arrow",
-      "label": "FWHT-1024 + GEMV/WMMA"
-    },
-    {
-      "id": "e400000000000004",
-      "fromNode": "c300000000000004",
-      "fromSide": "bottom",
-      "toNode": "c300000000000005",
-      "toSide": "top",
-      "toEnd": "arrow",
-      "label": "48 GDN + 16 Full Attn"
-    },
-    {
-      "id": "e400000000000005",
-      "fromNode": "c300000000000005",
-      "fromSide": "right",
-      "toNode": "c300000000000006",
-      "toSide": "left",
-      "toEnd": "arrow",
-      "label": "hidden state + GDN snapshots"
-    },
-    {
-      "id": "e400000000000006",
-      "fromNode": "c300000000000006",
-      "fromSide": "bottom",
-      "toNode": "c30000000000000a",
-      "toSide": "top",
-      "toEnd": "arrow",
-      "label": "60 -> 118 tok/s"
-    },
-    {
-      "id": "e400000000000007",
-      "fromNode": "a100000000000002",
-      "fromSide": "bottom",
-      "toNode": "c300000000000007",
-      "toSide": "top",
-      "toEnd": "arrow",
-      "label": "rationale"
-    },
-    {
-      "id": "e400000000000008",
-      "fromNode": "c300000000000007",
-      "fromSide": "right",
-      "toNode": "c300000000000008",
-      "toSide": "left",
-      "toEnd": "arrow",
-      "label": "consequences"
-    }
-  ]
+	"nodes":[
+		{"id":"a100000000000001","type":"group","x":0,"y":0,"width":420,"height":820,"label":"Load & Preprocessing","color":"4"},
+		{"id":"a100000000000002","type":"group","x":480,"y":0,"width":920,"height":820,"label":"gfx1101 GPU Compute Engine","color":"6"},
+		{"id":"a100000000000003","type":"group","x":0,"y":900,"width":1400,"height":360,"label":"Engineering Analysis & Verification","color":"2"},
+		{"id":"b200000000000001","type":"text","x":0,"y":-180,"width":1400,"height":120,"color":"5","text":"# bonsai-gfx1101 Architecture Map\n\nSingle-model Rust + AOT HIP (`gfx1101` / RDNA 3) inference engine for `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf` + `mmproj-BF16.gguf`.\n**RX 7800 XT (ROCm 7.2):** `60.07 tok/s` single-token decode · `107.00 tok/s` code (`--mtp 3`) · `117.98 tok/s` vision+text (`--mtp 3`)."},
+		{"id":"b200000000000002","type":"text","x":40,"y":60,"width":340,"height":180,"text":"### Host Pipeline (Rust)\n- Zero-copy `mmap` GGUF v3 reader (`gguf.rs`)\n- Embedded Qwen3.5 byte-level BPE (`tokenizer.rs`)\n- Dynamic `amdhip64_7.dll` FFI (`hip.rs`)\n- Image resize + bicubic/bilinear patch prep (`vision.rs`)"},
+		{"id":"c300000000000001","type":"file","x":40,"y":280,"width":340,"height":220,"file":"Architecture/System Overview.md"},
+		{"id":"c300000000000002","type":"file","x":40,"y":540,"width":340,"height":240,"file":"Architecture/Vision Encoder (mmproj-BF16).md"},
+		{"id":"b200000000000003","type":"text","x":520,"y":60,"width":840,"height":140,"text":"### AOT HSACO Kernel Suite (`kernels/kernels.hip` -> `gfx1101`)\nCompiled by `build.rs` into an embedded Wave32 HSACO binary with **zero scratch spills**: tile-major `PQ2_0` weights, `0x64006400` FP16 bit-trick dequant, in-register FWHT-1024, `1x2` 8-wave FP16 WMMA, and HIP Graph replay via `kv_pos_dev`."},
+		{"id":"c300000000000003","type":"file","x":520,"y":240,"width":390,"height":250,"file":"Architecture/PQ2_0 Quantization & Tile Layout.md"},
+		{"id":"c300000000000004","type":"file","x":970,"y":240,"width":390,"height":250,"file":"Architecture/Hadamard & Fused Kernels.md"},
+		{"id":"c300000000000005","type":"file","x":520,"y":530,"width":390,"height":250,"file":"Architecture/Hybrid Attention & Gated DeltaNet.md"},
+		{"id":"c300000000000006","type":"file","x":970,"y":530,"width":390,"height":250,"file":"Architecture/MTP Speculative Decoding & HIP Graphs.md"},
+		{"id":"c300000000000007","type":"file","x":40,"y":960,"width":300,"height":260,"file":"Engineering/Design Decisions.md"},
+		{"id":"c300000000000008","type":"file","x":380,"y":960,"width":300,"height":260,"file":"Engineering/Tradeoffs.md"},
+		{"id":"c300000000000009","type":"file","x":720,"y":960,"width":300,"height":260,"color":"1","file":"Engineering/Bugs & Known Limitations.md"},
+		{"id":"c30000000000000a","type":"file","x":1060,"y":960,"width":300,"height":260,"color":"4","file":"Engineering/Benchmarks & Profiling History.md"}
+	],
+	"edges":[
+		{"id":"e400000000000001","fromNode":"c300000000000001","fromSide":"right","toNode":"c300000000000003","toSide":"left","toEnd":"arrow","label":"tile-major upload"},
+		{"id":"e400000000000002","fromNode":"c300000000000002","fromSide":"right","toNode":"c300000000000005","toSide":"left","toEnd":"arrow","label":"5120-d tokens + 3D M-RoPE"},
+		{"id":"e400000000000003","fromNode":"c300000000000003","fromSide":"right","toNode":"c300000000000004","toSide":"left","toEnd":"arrow","label":"FWHT-1024 + GEMV/WMMA"},
+		{"id":"e400000000000004","fromNode":"c300000000000004","fromSide":"bottom","toNode":"c300000000000005","toSide":"top","toEnd":"arrow","label":"48 GDN + 16 Full Attn"},
+		{"id":"e400000000000005","fromNode":"c300000000000005","fromSide":"right","toNode":"c300000000000006","toSide":"left","toEnd":"arrow","label":"hidden state + GDN snapshots"},
+		{"id":"e400000000000006","fromNode":"c300000000000006","fromSide":"bottom","toNode":"c30000000000000a","toSide":"top","toEnd":"arrow","label":"60 -> 118 tok/s"},
+		{"id":"e400000000000007","fromNode":"a100000000000002","fromSide":"bottom","toNode":"c300000000000007","toSide":"top","toEnd":"arrow","label":"rationale"},
+		{"id":"e400000000000008","fromNode":"c300000000000007","fromSide":"right","toNode":"c300000000000008","toSide":"left","toEnd":"arrow","label":"consequences"}
+	]
 }

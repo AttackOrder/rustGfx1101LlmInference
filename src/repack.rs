@@ -266,26 +266,30 @@ pub fn upload_f32(hip: &HipContext, gguf: &GgufFile, name: &str) -> Result<Devic
     Ok(buf)
 }
 
-/// Upload two F32 matrices concatenated along N (used to fuse ssm_alpha + ssm_beta).
-pub fn upload_f32_fused(
+/// Upload two F32 matrices concatenated along N, converting to FP16 on load
+/// (halves ssm_alpha + ssm_beta GDDR6 traffic from 94 MB/tok -> 47 MB/tok).
+pub fn upload_f16_fused(
     hip: &HipContext,
     gguf: &GgufFile,
     names: &[&str],
 ) -> Result<DeviceBuf, String> {
-    let mut total_bytes = 0usize;
+    let mut total_elems = 0usize;
     for &name in names {
         let info = gguf.tensor_info(name)?;
         if info.ggml_type != GGML_TYPE_F32 {
             return Err(format!("Expected F32 for '{name}', got {}", info.ggml_type));
         }
-        total_bytes += info.byte_size;
+        total_elems += info.byte_size / 4;
     }
-    let buf = hip.alloc(total_bytes)?;
-    let mut off = 0usize;
+    let mut f16_host = Vec::with_capacity(total_elems);
     for &name in names {
         let raw = gguf.tensor_bytes(name)?;
-        hip.upload_at(&buf, off, raw)?;
-        off += raw.len();
+        for chunk in raw.chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            f16_host.push(half::f16::from_f32(v).to_bits());
+        }
     }
+    let buf = hip.alloc(f16_host.len() * 2)?;
+    hip.upload(&buf, &f16_host)?;
     Ok(buf)
 }

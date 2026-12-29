@@ -11,8 +11,8 @@ use crate::gguf::GgufFile;
 use crate::hip::{HipContext, arg_ptr};
 use crate::model::{
     BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, argmax_logits_gpu, decode_step_m1,
-    forward_mtp_step, forward_trunk_from_x, launch_embed_tokens, launch_pq2_matmul,
-    register_all_kernels, verify_batch_mtp,
+    draft_prompt_lookup, forward_mtp_step, forward_trunk_from_x, launch_embed_tokens,
+    launch_pq2_matmul, register_all_kernels, verify_batch_mtp,
 };
 use crate::repack::pack_pq2_word;
 use crate::sampler::{Sampler, SamplerConfig};
@@ -39,7 +39,9 @@ struct CliArgs {
     min_p: f32,
     seed: u64,
     mtp_draft: usize,
+    lookup_draft: usize,
     use_graph: bool,
+    fp32_ssm: bool,
     enable_thinking: bool,
     raw_prompt: bool,
     self_test: bool,
@@ -66,7 +68,9 @@ fn parse_args() -> CliArgs {
         min_p: 0.05,
         seed: 42,
         mtp_draft: 2,
+        lookup_draft: 0,
         use_graph: true,
+        fp32_ssm: true,
         enable_thinking: false,
         raw_prompt: false,
         self_test: false,
@@ -147,8 +151,26 @@ fn parse_args() -> CliArgs {
             "--no-mtp" => {
                 cfg.mtp_draft = 0;
             }
+            "--lookup" => {
+                if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    if let Ok(k) = args[i + 1].parse::<usize>() {
+                        i += 1;
+                        cfg.lookup_draft = k.min(MAX_MTP_DRAFT);
+                    } else {
+                        cfg.lookup_draft = MAX_MTP_DRAFT;
+                    }
+                } else {
+                    cfg.lookup_draft = MAX_MTP_DRAFT;
+                }
+            }
             "--no-graph" => {
                 cfg.use_graph = false;
+            }
+            "--fp32-ssm" => {
+                cfg.fp32_ssm = true;
+            }
+            "--fp16-ssm" | "--fp16-ssdm" => {
+                cfg.fp32_ssm = false;
             }
             "--think" => {
                 cfg.enable_thinking = true;
@@ -211,7 +233,10 @@ fn parse_args() -> CliArgs {
                      \t--temp <F>               Temperature (0 = greedy, default: 0.0)\n\
                      \t--mtp <K>                MTP speculative draft steps 0..4 (default: 2)\n\
                      \t--no-mtp                 Disable MTP speculative decoding\n\
+                     \t--lookup [K]             Prompt-lookup n-gram drafting 1..4 (works w/ --no-mtp!)\n\
                      \t--no-graph               Disable HIP Graph capture/replay\n\
+                     \t--fp32-ssm               Use lossless FP32 GDN SSM state (default)\n\
+                     \t--fp16-ssm               Opt-in to factorized FP16 (S=c*U) GDN SSM state (alias: --fp16-ssdm)\n\
                      \t--think                  Enable <think> reasoning block\n\
                      \t--raw                    Send prompt verbatim without chat template\n\
                      \t--serve [HOST:PORT]      Start OpenAI-compatible HTTP server (default: 127.0.0.1:8080)\n\
@@ -402,26 +427,43 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
 fn run_profile(hip: &HipContext) -> Result<(), String> {
     println!("[profile] Microbenchmarking gfx1101 kernels on real Bonsai-27B shapes...");
     let shapes = [
-        ("ffn_gate_up (5120->34816)", 5120usize, 34816usize),
-        ("ffn_down    (17408->5120)", 17408, 5120),
-        ("gdn_qkv_z   (5120->16384)", 5120, 16384),
-        ("lm_head     (5120->248320)", 5120, 248320),
+        ("ffn_gate_up (5120->34816)", 5120usize, 34816usize, 64usize),
+        ("ffn_down    (17408->5120)", 17408, 5120, 64),
+        ("gdn_qkv_z   (5120->16384)", 5120, 16384, 48),
+        ("attn_qkv    (5120->14336)", 5120, 14336, 16),
+        ("out_proj    (6144->5120) ", 6144, 5120, 64),
+        ("lm_head     (5120->248320)", 5120, 248320, 1),
     ];
-    for (name, k, n) in shapes {
+    let mut gemv_ms_total = [0.0f64; 4]; // M=1, M=4, M=5, M=480
+    // Warm up GPU P-state clocks so the first shape isn't measured on idle clocks
+    {
+        let w_warm = crate::repack::Pq2GpuMatrix {
+            qs: hip.alloc_zeroed(248320 * (5120 / 16) * 4)?,
+            scales: hip.alloc_zeroed(248320 * (5120 / 128) * 2)?,
+            k: 5120,
+            n: 248320,
+        };
+        let x_warm = hip.alloc_zeroed(5120 * 2)?;
+        let out_warm = hip.alloc_zeroed(248320 * 4)?;
+        for _ in 0..80 {
+            launch_pq2_matmul(hip, &w_warm, x_warm.ptr(), ptr::null_mut(), out_warm.ptr(), 1)?;
+        }
+        hip.sync()?;
+    }
+    for (name, k, n, count) in shapes {
         let w_bytes = n * (k / 16) * 4 + n * (k / 128) * 2;
         let qs = hip.alloc_zeroed(n * (k / 16) * 4)?;
         let sc = hip.alloc_zeroed(n * (k / 128) * 2)?;
         let w = crate::repack::Pq2GpuMatrix { qs, scales: sc, k, n };
-        let x = hip.alloc_zeroed(128 * k * 2)?;
-        let out = hip.alloc_zeroed(128 * n * 4)?;
+        let x = hip.alloc_zeroed(480 * k * 2)?;
+        let out = hip.alloc_zeroed(480 * n * 4)?;
 
-        for m in [1usize, 4, 128] {
-            // Warmup
+        for (mi_idx, m) in [1usize, 4, 5, 480].into_iter().enumerate() {
             for _ in 0..5 {
                 launch_pq2_matmul(hip, &w, x.ptr(), ptr::null_mut(), out.ptr(), m)?;
             }
             hip.sync()?;
-            let iters = if m == 128 { 30 } else { 80 };
+            let iters = if m >= 128 { 10 } else { 60 };
             let t0 = Instant::now();
             for _ in 0..iters {
                 launch_pq2_matmul(hip, &w, x.ptr(), ptr::null_mut(), out.ptr(), m)?;
@@ -430,7 +472,230 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
             let gbps = (w_bytes as f64) / (us * 1e3);
             let tflops = (2.0 * m as f64 * k as f64 * n as f64) / (us * 1e6);
-            println!("  {name:28} M={m:3}: {us:7.1} us | {gbps:6.1} GB/s | {tflops:5.2} TFLOPS");
+            if mi_idx < 4 && (mi_idx < 3 || !name.starts_with("lm_head")) {
+                gemv_ms_total[mi_idx] += (us * count as f64) / 1000.0;
+            }
+            println!(
+                "  {name:28} M={m:3}: {us:7.1} us | {gbps:6.1} GB/s | {tflops:5.2} TFLOPS (x{count:2} = {:.2} ms)",
+                (us * count as f64) / 1000.0
+            );
+        }
+    }
+
+    // Profile full 64-layer non-GEMV verify & prefill breakdown for M = 1, 4, 5, 480
+    println!("\n[profile] Full 64-layer Verify & Prefill Breakdown (M=1, M=4, M=5, M=480):");
+    let qkv_buf = hip.alloc_zeroed(480 * 16384 * 4)?;
+    let conv_w = hip.alloc_zeroed(10240 * 4 * 4)?;
+    let conv_st = hip.alloc_zeroed(10240 * 3 * 4)?;
+    let snap_conv = hip.alloc_zeroed(5 * 10240 * 3 * 4)?;
+    let out_qkv = hip.alloc_zeroed(480 * 10240 * 4)?;
+    let ab_w = hip.alloc_zeroed(96 * 5120 * 2)?;
+    let x_norm = hip.alloc_zeroed(480 * 5120 * 4)?;
+    let out_ab = hip.alloc_zeroed(480 * 96 * 4)?;
+    let dt_bias = hip.alloc_zeroed(48 * 4)?;
+    let ssm_a = hip.alloc_zeroed(48 * 4)?;
+    let ssm_st = hip.alloc_zeroed(48 * 128 * 128 * 2)?;
+    let ssm_sc = hip.alloc_zeroed(48 * 128 * 4)?;
+    let snap_ssm = hip.alloc_zeroed(5 * 48 * 128 * 128 * 2)?;
+    let snap_ssm_sc = hip.alloc_zeroed(5 * 48 * 128 * 4)?;
+    let gdn_out = hip.alloc_zeroed(480 * 6144 * 4)?;
+    let ssm_norm = hip.alloc_zeroed(128 * 4)?;
+    let signs = hip.alloc_zeroed(17408 * 4)?;
+    let rot_f16 = hip.alloc_zeroed(480 * 17408 * 2)?;
+    let ffn_gu = hip.alloc_zeroed(480 * 34816 * 4)?;
+    let rms_w = hip.alloc_zeroed(5120 * 4)?;
+
+    for (idx, m) in [1usize, 4, 5, 480].into_iter().enumerate() {
+        let mut mi = m as i32;
+        let mut eps = 1e-6f32;
+        let iters = if m > 5 { 15 } else { 60 };
+        let time_k = |f: &mut dyn FnMut() -> Result<(), String>, n_it: usize| -> Result<f64, String> {
+            for _ in 0..5 { f()?; }
+            hip.sync()?;
+            let t0 = Instant::now();
+            for _ in 0..n_it { f()?; }
+            hip.sync()?;
+            Ok(t0.elapsed().as_secs_f64() * 1e6 / n_it as f64)
+        };
+
+        let us_conv_ab = time_k(&mut || {
+            let mut p0 = qkv_buf.ptr(); let mut p1 = conv_w.ptr(); let mut p2 = conv_st.ptr();
+            let mut p3 = if m > 1 && m <= 5 { snap_conv.ptr() } else { ptr::null_mut() };
+            let mut p4 = out_qkv.ptr(); let mut p5 = ab_w.ptr(); let mut p6 = x_norm.ptr(); let mut p7 = out_ab.ptr();
+            let mut args = [arg_ptr(&mut p0), arg_ptr(&mut p1), arg_ptr(&mut p2), arg_ptr(&mut p3), arg_ptr(&mut p4), arg_ptr(&mut p5), arg_ptr(&mut p6), arg_ptr(&mut p7), arg_ptr(&mut mi), arg_ptr(&mut eps)];
+            let conv_k = if m > 5 { "gdn_conv1d_and_alpha_beta_prefill" } else { "gdn_conv1d_and_alpha_beta" };
+            hip.launch(hip.kernel(conv_k), (176, 1, 1), (128, 1, 1), 0, &mut args)
+        }, iters)?;
+
+        let us_gdn = time_k(&mut || {
+            let mut p0 = out_qkv.ptr(); let mut p1 = out_ab.ptr(); let mut p2 = dt_bias.ptr(); let mut p3 = ssm_a.ptr();
+            let mut p4 = ssm_st.ptr();
+            let mut p4s = ssm_sc.ptr();
+            let mut p5 = if m > 1 && m <= 5 { snap_ssm.ptr() } else { ptr::null_mut() };
+            let mut p5s = if m > 1 && m <= 5 { snap_ssm_sc.ptr() } else { ptr::null_mut() };
+            let mut p6 = gdn_out.ptr();
+            if m > 5 {
+                let mut args = [arg_ptr(&mut p0), arg_ptr(&mut p1), arg_ptr(&mut p2), arg_ptr(&mut p3), arg_ptr(&mut p4), arg_ptr(&mut p4s), arg_ptr(&mut p6), arg_ptr(&mut mi)];
+                hip.launch(hip.kernel("gated_delta_net_prefill"), (48, 8, 1), (128, 1, 1), 0, &mut args)
+            } else {
+                let mut args = [arg_ptr(&mut p0), arg_ptr(&mut p1), arg_ptr(&mut p2), arg_ptr(&mut p3), arg_ptr(&mut p4), arg_ptr(&mut p4s), arg_ptr(&mut p5), arg_ptr(&mut p5s), arg_ptr(&mut p6), arg_ptr(&mut mi)];
+                hip.launch(hip.kernel("gated_delta_net_step"), (48, 4, 1), (128, 1, 1), 0, &mut args)
+            }
+        }, iters)?;
+
+        let us_gdn_norm = time_k(&mut || {
+            let mut p0 = gdn_out.ptr(); let mut p1 = qkv_buf.ptr(); let mut p2 = ssm_norm.ptr(); let mut p3 = signs.ptr(); let mut p4 = rot_f16.ptr();
+            let mut args = [arg_ptr(&mut p0), arg_ptr(&mut p1), arg_ptr(&mut p2), arg_ptr(&mut p3), arg_ptr(&mut p4), arg_ptr(&mut eps)];
+            hip.launch(hip.kernel("gdn_norm_gate_perm_fwht_6144"), (6, m as u32, 1), (256, 1, 1), 0, &mut args)
+        }, iters)?;
+
+        let us_rms = time_k(&mut || {
+            let mut p0 = x_norm.ptr(); let mut p1 = rms_w.ptr(); let mut p2 = signs.ptr(); let mut p3 = rot_f16.ptr(); let mut p4: *mut std::ffi::c_void = ptr::null_mut();
+            let mut args = [arg_ptr(&mut p0), arg_ptr(&mut p1), arg_ptr(&mut p2), arg_ptr(&mut p3), arg_ptr(&mut p4), arg_ptr(&mut eps)];
+            hip.launch(hip.kernel("rmsnorm_sign_fwht_5120"), (5, m as u32, 1), (256, 1, 1), 0, &mut args)
+        }, iters)?;
+
+        let us_swiglu = time_k(&mut || {
+            let mut p0 = ffn_gu.ptr(); let mut p1 = signs.ptr(); let mut p2 = rot_f16.ptr(); let mut nff = 17408i32;
+            let mut args = [arg_ptr(&mut p0), arg_ptr(&mut p1), arg_ptr(&mut p2), arg_ptr(&mut nff)];
+            hip.launch(hip.kernel("swiglu_sign_fwht_f16"), (17, m as u32, 1), (256, 1, 1), 0, &mut args)
+        }, iters)?;
+
+        let ms_conv = us_conv_ab * 48.0 / 1000.0;
+        let ms_gdn = us_gdn * 48.0 / 1000.0;
+        let ms_gnorm = us_gdn_norm * 48.0 / 1000.0;
+        let ms_rms = us_rms * 129.0 / 1000.0;
+        let ms_swi = us_swiglu * 64.0 / 1000.0;
+        let ms_sum = gemv_ms_total[idx] + ms_conv + ms_gdn + ms_gnorm + ms_rms + ms_swi;
+        println!(
+            "  M={m}: PQ2_GEMV={:.2}ms | GDN_conv+ab(x48)={:.2}ms ({:.1}us) | GDN_step(x48)={:.2}ms ({:.1}us) | GDN_norm(x48)={:.2}ms | RMS+FWHT(x129)={:.2}ms | SwiGLU(x64)={:.2}ms | SUBTOTAL={:.2}ms",
+            gemv_ms_total[idx], ms_conv, us_conv_ab, ms_gdn, us_gdn, ms_gnorm, ms_rms, ms_swi, ms_sum
+        );
+    }
+
+    // Profile TRUE 16-layer COLD Q8_0 Split-K Decode Attention (2.28 GB GDDR6, zero L2 reuse!)
+    println!("\n[profile] TRUE 16-Layer COLD Q8_0 Split-K Decode Attention (ctx=65536, M=1, M=4, M=5):");
+    let q_buf = hip.alloc_zeroed(5 * 24 * 256 * 4)?;
+    let part_o = hip.alloc_zeroed(5 * 24 * 128 * 256 * 4)?;
+    let part_ml = hip.alloc_zeroed(5 * 24 * 128 * 2 * 4)?;
+    let attn_out = hip.alloc_zeroed(5 * 24 * 256 * 4)?;
+    let kv_pos_dev = hip.alloc_zeroed(16)?;
+    hip.sync()?;
+    let kvp = [65535i32];
+    hip.upload(&kv_pos_dev, &kvp)?;
+    hip.sync()?;
+
+    {
+        let stride = 131089usize;
+        let mut kqs = Vec::with_capacity(16);
+        let mut kss = Vec::with_capacity(16);
+        let mut vqs = Vec::with_capacity(16);
+        let mut vss = Vec::with_capacity(16);
+        for _ in 0..16 {
+            kqs.push(hip.alloc_zeroed(stride * 4 * 256)?);
+            kss.push(hip.alloc_zeroed(stride * 4 * 8 * 2)?);
+            vqs.push(hip.alloc_zeroed(stride * 4 * 256)?);
+            vss.push(hip.alloc_zeroed(stride * 4 * 8 * 2)?);
+        }
+        hip.sync()?;
+        let kv_bytes_16l = 65536.0 * 16.0 * 4.0 * 2.0 * (256.0 + 16.0);
+        for &(m_sk, ns_val, use_wmma) in &[
+            (1u32, 60i32, false),
+            (1u32, 60i32, true),
+            (1u32, 90i32, true),
+            (4u32, 30i32, true),
+            (4u32, 60i32, true),
+            (4u32, 90i32, true),
+            (5u32, 60i32, true),
+        ] {
+            let max_ctx_i32 = stride as i32;
+            let mi = m_sk as i32;
+            let q_p = q_buf.ptr();
+            let po_p = part_o.ptr();
+            let pml_p = part_ml.ptr();
+            let kvp_p = kv_pos_dev.ptr();
+            let out_p = attn_out.ptr();
+            let run_once = |kqs: &[crate::hip::DeviceBuf], kss: &[crate::hip::DeviceBuf], vqs: &[crate::hip::DeviceBuf], vss: &[crate::hip::DeviceBuf]| -> Result<(), String> {
+                let mut q_p = q_p; let mut po_p = po_p; let mut pml_p = pml_p; let mut kvp_p = kvp_p; let mut out_p = out_p;
+                let mut ns = ns_val; let mut max_ctx_i32 = max_ctx_i32; let mut mi = mi;
+                for l in 0..16 {
+                    let mut kc_p = kqs[l].ptr(); let mut ks_p = kss[l].ptr();
+                    let mut vc_p = vqs[l].ptr(); let mut vs_p = vss[l].ptr();
+                    if !use_wmma {
+                        let mut a1 = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut kvp_p), arg_ptr(&mut ns), arg_ptr(&mut max_ctx_i32)];
+                        hip.launch(hip.kernel("full_attn_gqa_splitk"), (4, ns as u32, 1), (192, 1, 1), 0, &mut a1)?;
+                    } else {
+                        let (wk, wthr) = if m_sk <= 2 { ("full_attn_gqa_splitk_wmma_g1", 128u32) } else { ("full_attn_gqa_splitk_wmma_g2", 256u32) };
+                        let mut a1 = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut kvp_p), arg_ptr(&mut ns), arg_ptr(&mut max_ctx_i32), arg_ptr(&mut mi)];
+                        hip.launch(hip.kernel(wk), (4, ns as u32, 1), (wthr, 1, 1), 0, &mut a1)?;
+                    }
+                    let mut a2 = [arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut out_p), arg_ptr(&mut ns)];
+                    hip.launch(hip.kernel("full_attn_gqa_splitk_reduce"), (24, m_sk, 1), (256, 1, 1), 0, &mut a2)?;
+                }
+                Ok(())
+            };
+            for _ in 0..2 { run_once(&kqs, &kss, &vqs, &vss)?; }
+            hip.sync()?;
+            let iters = 10;
+            let t0 = Instant::now();
+            for _ in 0..iters { run_once(&kqs, &kss, &vqs, &vss)?; }
+            hip.sync()?;
+            let ms_16l = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let eff_gbps = kv_bytes_16l / (ms_16l * 1e6);
+            let tag = if use_wmma { "WMMA  " } else { "SCALAR" };
+            println!(
+                "  ctx=65536 M={m_sk} {tag} splits={ns_val:2}: {:6.1} us/layer | x16 = {ms_16l:6.2} ms | COLD KV_BW = {eff_gbps:5.1} GB/s ({:.2} ms/q)",
+                ms_16l * 1000.0 / 16.0, ms_16l / (m_sk as f64)
+            );
+        }
+    }
+    let max_ctx = 131089usize;
+    let k_q8 = hip.alloc_zeroed(max_ctx * 4 * 256)?;
+    let k_sc = hip.alloc_zeroed(max_ctx * 4 * 8 * 2)?;
+    let v_q8 = hip.alloc_zeroed(max_ctx * 4 * 256)?;
+    let v_sc = hip.alloc_zeroed(max_ctx * 4 * 8 * 2)?;
+
+    // Profile Q8_0 WMMA FlashAttention-2 Prefill (16 Full-Attn Layers, M=240 [60 blk], M=256 [64 blk], M=480 [120 blk])
+    println!("\n[profile] Q8_0 FlashAttention-2 Prefill (16 Full-Attn Layers):");
+    let q_pre = hip.alloc_zeroed(480 * 24 * 256 * 2)?;
+    let out_pre = hip.alloc_zeroed(480 * 24 * 256 * 4)?;
+    hip.sync()?;
+    for &m_chunk in &[240usize, 256, 480] {
+        for &kv_start in &[16384usize, 32768, 65280] {
+            let kvp = [kv_start as i32];
+            hip.upload(&kv_pos_dev, &kvp)?;
+            hip.sync()?;
+            let mut q_p = q_pre.ptr();
+            let mut kc_p = k_q8.ptr();
+            let mut ks_p = k_sc.ptr();
+            let mut vc_p = v_q8.ptr();
+            let mut vs_p = v_sc.ptr();
+            let mut out_p = out_pre.ptr();
+            let mut kvp_p = kv_pos_dev.ptr();
+            let mut mi = m_chunk as i32;
+            let mut max_ctx_i32 = max_ctx as i32;
+            let gy = ((m_chunk + 15) / 16) as u32;
+            for _ in 0..2 {
+                let mut a = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut out_p), arg_ptr(&mut kvp_p), arg_ptr(&mut mi), arg_ptr(&mut max_ctx_i32)];
+                hip.launch(hip.kernel("full_attn_flash_prefill_q8"), (4, gy, 1), (192, 1, 1), 0, &mut a)?;
+            }
+            hip.sync()?;
+            let iters = 10;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let mut a = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut out_p), arg_ptr(&mut kvp_p), arg_ptr(&mut mi), arg_ptr(&mut max_ctx_i32)];
+                hip.launch(hip.kernel("full_attn_flash_prefill_q8"), (4, gy, 1), (192, 1, 1), 0, &mut a)?;
+            }
+            hip.sync()?;
+            let ms_1l = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            let ms_16l = ms_1l * 16.0;
+            let flops_1l = 4.0 * 24.0 * (m_chunk as f64) * (kv_start as f64 + (m_chunk as f64) * 0.5) * 256.0;
+            let tflops = flops_1l / (ms_1l * 1e9);
+            println!(
+                "  M={m_chunk:3} ({:3} blk) kv_start={kv_start:5}: {ms_1l:6.2} ms/layer | x16 = {ms_16l:6.1} ms/chunk ({:.2} ms/tok) | {tflops:5.2} TFLOPS",
+                4 * gy,
+                ms_16l / (m_chunk as f64)
+            );
         }
     }
     Ok(())
@@ -498,7 +763,9 @@ fn main() -> Result<(), String> {
             default_min_p: args.min_p,
             default_seed: args.seed,
             mtp_draft: args.mtp_draft,
+            lookup_draft: args.lookup_draft,
             use_graph: args.use_graph,
+            fp32_ssm: args.fp32_ssm,
             default_thinking: args.enable_thinking,
             max_pixels: args.max_pixels,
         };
@@ -569,13 +836,39 @@ fn main() -> Result<(), String> {
     }
 
     let n_prefill = prefill_tokens.len();
-    let max_batch = 128usize.min(n_prefill.max(MAX_MTP_DRAFT + 1));
+    let max_batch = 480usize.min(n_prefill.max(MAX_MTP_DRAFT + 1));
     let active_mtp = if model.mtp.is_some() && args.mtp_draft > 0 && args.temperature <= 1e-6 {
         args.mtp_draft
     } else {
         0
     };
-    let mut state = BonsaiState::new(&hip, args.ctx_len, max_batch, active_mtp > 0)?;
+    let active_lookup = if active_mtp == 0 && args.lookup_draft > 0 && args.temperature <= 1e-6 {
+        args.lookup_draft
+    } else {
+        0
+    };
+    let mut state = BonsaiState::new(
+        &hip,
+        args.ctx_len,
+        max_batch,
+        active_mtp > 0,
+        active_lookup > 0,
+        args.fp32_ssm,
+    )?;
+    if let Ok((free, total)) = hip.mem_info() {
+        let kv_layers = if active_mtp > 0 { 17usize } else { 16usize };
+        let kv_gb = (kv_layers * 2 * state.kv_stride * 4 * (256 + 16)) as f64 / 1e9;
+        let gdn_tag = if args.fp32_ssm { "fp32" } else { "fp16-scaled(S=c*U)" };
+        eprintln!(
+            "[state] Allocated Q8_0 KV ({:.2} GB, {}L x ctx={}) + GDN={} + scratch (total VRAM used: {:.2} GB, free: {:.2} GB)",
+            kv_gb,
+            kv_layers,
+            args.ctx_len,
+            gdn_tag,
+            (total - free) as f64 / 1e9,
+            free as f64 / 1e9
+        );
+    }
     let mut sampler = Sampler::new(SamplerConfig {
         temperature: args.temperature,
         top_k: args.top_k,
@@ -737,9 +1030,16 @@ fn main() -> Result<(), String> {
     // Initially: pending_mtp_toks = [next_tok], pending_mtp_pos = [cur_mrope_pos], mtp_h_saved[0] = h_{L-1}
     let mut pending_mtp_toks: Vec<u32> = vec![next_tok];
     let mut pending_mtp_pos: Vec<[i32; 3]> = vec![[cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]];
+    let mut lookup_hist: Vec<u32> = if active_lookup > 0 {
+        prompt_tokens.clone()
+    } else {
+        Vec::new()
+    };
 
-    while generated_tokens < args.max_tokens && state.kv_pos + active_mtp + 1 < args.ctx_len {
-        if active_mtp == 0 {
+    while generated_tokens < args.max_tokens
+        && state.kv_pos + active_mtp.max(active_lookup) + 1 < args.ctx_len
+    {
+        if active_mtp == 0 && active_lookup == 0 {
             let greedy = args.temperature <= 1e-6;
             let pos = [cur_mrope_pos, cur_mrope_pos, cur_mrope_pos];
             let maybe_id =
@@ -755,6 +1055,88 @@ fn main() -> Result<(), String> {
 
             if !emit_token(next_tok, &mut generated_tokens) {
                 break;
+            }
+        } else if active_lookup > 0 {
+            let drafts = draft_prompt_lookup(&lookup_hist, next_tok, active_lookup, |t| {
+                tok.is_stop_token(t)
+            });
+            if drafts.is_empty() {
+                let pos = [cur_mrope_pos, cur_mrope_pos, cur_mrope_pos];
+                let id =
+                    decode_step_m1(&hip, &model, &mut state, next_tok, pos, true, args.use_graph)?
+                        .unwrap();
+                lookup_hist.push(next_tok);
+                cur_mrope_pos += 1;
+                next_tok = id;
+                if !emit_token(next_tok, &mut generated_tokens) {
+                    break;
+                }
+            } else {
+                let k_draft = drafts.len();
+                mtp_drafted += k_draft;
+                mtp_verify_calls += 1;
+
+                let mut verify_toks = Vec::with_capacity(1 + k_draft);
+                let mut verify_pos = Vec::with_capacity(1 + k_draft);
+                verify_toks.push(next_tok);
+                verify_pos.push([cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]);
+                for (j, &dt) in drafts.iter().enumerate() {
+                    verify_toks.push(dt);
+                    let p = cur_mrope_pos + 1 + j as i32;
+                    verify_pos.push([p, p, p]);
+                }
+
+                let kv_before = state.kv_pos;
+                let target_ids = verify_batch_mtp(
+                    &hip,
+                    &model,
+                    &mut state,
+                    &verify_toks,
+                    &verify_pos,
+                    args.use_graph,
+                )?;
+
+                let mut n_acc = 0usize;
+                for j in 0..k_draft {
+                    if target_ids[j] == drafts[j] {
+                        n_acc += 1;
+                    } else {
+                        break;
+                    }
+                }
+                mtp_accepted += n_acc;
+
+                if n_acc < k_draft {
+                    state.kv_pos = kv_before + 1 + n_acc;
+                    state.rollback_gdn_to_slot(&hip, n_acc)?;
+                }
+
+                lookup_hist.push(next_tok);
+                for j in 0..n_acc {
+                    lookup_hist.push(drafts[j]);
+                }
+
+                let bonus_tok = target_ids[n_acc];
+                let mut stopped = false;
+                for j in 0..n_acc {
+                    if generated_tokens >= args.max_tokens
+                        || !emit_token(drafts[j], &mut generated_tokens)
+                    {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if !stopped && generated_tokens < args.max_tokens {
+                    if !emit_token(bonus_tok, &mut generated_tokens) {
+                        stopped = true;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+
+                cur_mrope_pos += (1 + n_acc) as i32;
+                next_tok = bonus_tok;
             }
         } else {
             // Step A: MTP drafting!
@@ -910,10 +1292,11 @@ fn main() -> Result<(), String> {
         },
         if args.use_graph { " [HIP Graph]" } else { "" }
     );
-    if active_mtp > 0 && mtp_drafted > 0 {
+    if (active_mtp > 0 || active_lookup > 0) && mtp_drafted > 0 {
         eprintln!(
-            "[mtp]    draft_k={}, accepted={}/{} ({:.1}%), avg_tokens/verify={:.2}",
-            active_mtp,
+            "[{}] draft_k={}, accepted={}/{} ({:.1}%), avg_tokens/verify={:.2}",
+            if active_mtp > 0 { "mtp" } else { "lookup" },
+            if active_mtp > 0 { active_mtp } else { active_lookup },
             mtp_accepted,
             mtp_drafted,
             100.0 * mtp_accepted as f64 / mtp_drafted as f64,

@@ -54,10 +54,9 @@ Back to [[Home]] | See also: [[Tradeoffs]], [[Design Decisions]]
 
 ## Performance & Architectural Limitations
 
-### Full Attention Decode Lacks Split-K and GQA KV Sharing
-- **Location**: `kernels/bonsai_gfx1101.hip` (`full_attn_flash`)
-- At `M = 1`, `grid = (24, 1)` utilizes only 24 of 60 CUs on the RX 7800 XT and reads every KV head 6 times (once per Q head in the 6:1 GQA group).
-- **Impact**: Negligible below `~4K` context, but becomes a bottleneck at `16K–64K` context.
+### Full Attention Prefill vs. Decode
+- **Location**: `kernels/bonsai_gfx1101.hip` (`full_attn_gqa_splitk` + `full_attn_gqa_splitk_reduce`)
+- **Resolved for Decode (`kv_pos >= 256`)**: Decode/verify now uses 16-split GQA 6:1 KV-sharing (`64` workgroups loading each K/V head once into LDS across all 6 Q heads), lifting 4K-context `--no-mtp` decode from `50.31` → `61.22 tok/s`. At ultra-long contexts (`32K+`), adaptive `N_SPLITS` (> 16) could further improve scaling.
 
 ### ViT Attention Is Unfused $O(N^2)$ Without FlashAttention Tiling
 - **Location**: `kernels/bonsai_gfx1101.hip` (`vit_attention_f32`)
@@ -84,6 +83,6 @@ Back to [[Home]] | See also: [[Tradeoffs]], [[Design Decisions]]
 - [ ] Guard `n_prefill == 0` and return graceful `Err` on `ctx_len` overflow
 - [ ] Buffer incomplete UTF-8 byte sequences in `emit_token`
 - [ ] Split `blk.64` `Q` vs `K+V` projections so KV-only MTP catch-up skips `Q` (6× faster catch-up)
-- [ ] Implement Split-K GQA-grouped `full_attn_flash` for `16K–64K` long-context speed
+- [x] Implement Split-K GQA-grouped `full_attn_gqa_splitk` for long-context decode speed
 - [x] Add OpenAI-compatible HTTP server (`--serve`) with persistent VRAM weights, `BonsaiState::reset()`, `<tool_call>` parsing, and in-place KV + GDN + MTP prefix caching
 - [ ] Implement stochastic rejection sampling so MTP works with `--temp > 0`
