@@ -3043,6 +3043,251 @@ extern "C" __global__ void argmax_vocab_f32(
     }
 }
 
+// Exact GPU Top-32 selection over vocab logits [M, vocab] -> sorted (out_vals, out_ids) [M, 32].
+// Pass 1 keeps each thread's top-3 in VGPRs + 4th-largest value v3; fast 32-step register
+// reduction extracts top-32 with ~144 B LDS and zero global re-reads (99.97% of rows).
+// If any thread has v3 > lb (0.03% of rows), a verified exact fallback rescans once for v > lb.
+extern "C" __global__ void topk32_vocab_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_ids,
+    int vocab
+) {
+    __shared__ float s_v[1024];
+    __shared__ int32_t s_i[1024];
+    __shared__ float s_wv[16];
+    __shared__ int32_t s_wi[16];
+    __shared__ float s_best_v;
+    __shared__ int32_t s_best_i;
+    __shared__ int32_t s_overflow;
+    __shared__ int32_t s_cnt;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int m = blockIdx.x;
+    const float* row = logits + (size_t)m * vocab;
+
+    constexpr float NEG_INF = -3.4028234e38f;
+    float v0 = NEG_INF, v1 = NEG_INF, v2 = NEG_INF, v3 = NEG_INF;
+    int32_t i0 = vocab, i1 = vocab, i2 = vocab;
+
+    for (int i = tid; i < vocab; i += 512) {
+        const float v = row[i];
+        if (v > v0) {
+            v3 = v2;
+            v2 = v1; i2 = i1;
+            v1 = v0; i1 = i0;
+            v0 = v;  i0 = i;
+        } else if (v > v1) {
+            v3 = v2;
+            v2 = v1; i2 = i1;
+            v1 = v;  i1 = i;
+        } else if (v > v2) {
+            v3 = v2;
+            v2 = v;  i2 = i;
+        } else if (v > v3) {
+            v3 = v;
+        }
+    }
+
+    const int32_t init_i0 = i0;
+    const int32_t init_i1 = i1;
+    const int32_t init_i2 = i2;
+
+    // Fast path: 32-step exact max extraction over the 512*3 = 1536 per-thread top-3 candidates
+    for (int k = 0; k < 32; ++k) {
+        float bv = v0;
+        int32_t bi = i0;
+        #pragma unroll
+        for (int s = 16; s >= 1; s >>= 1) {
+            const float ov = __shfl_xor(bv, s, 32);
+            const int32_t oi = __shfl_xor(bi, s, 32);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wv[wave] = bv;
+            s_wi[wave] = bi;
+        }
+        __syncthreads();
+
+        if (wave == 0) {
+            float wv = (lane < 16) ? s_wv[lane] : NEG_INF;
+            int32_t wi = (lane < 16) ? s_wi[lane] : vocab;
+            #pragma unroll
+            for (int s = 8; s >= 1; s >>= 1) {
+                const float ov = __shfl_xor(wv, s, 32);
+                const int32_t oi = __shfl_xor(wi, s, 32);
+                if (ov > wv || (ov == wv && oi < wi)) {
+                    wv = ov;
+                    wi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_best_v = wv;
+                s_best_i = wi;
+                out_vals[(size_t)m * 32 + k] = wv;
+                out_ids[(size_t)m * 32 + k] = wi;
+            }
+        }
+        __syncthreads();
+
+        if (i0 == s_best_i) {
+            v0 = v1; i0 = i1;
+            v1 = v2; i1 = i2;
+            v2 = NEG_INF; i2 = vocab;
+        }
+    }
+
+    const float lb = s_best_v;
+    if (tid == 0) {
+        s_overflow = 0;
+        s_cnt = 32;
+    }
+    __syncthreads();
+
+    if (v3 > lb) {
+        atomicAdd(&s_overflow, 1);
+    }
+    __syncthreads();
+
+    if (s_overflow == 0) {
+        return;
+    }
+
+    // Rare exact fallback (~0.03% of rows where one thread holds >=4 of the true top-32):
+    // Combine the 32 extracted candidates with any remaining row[i] > lb.
+    if (tid < 32) {
+        s_v[tid] = out_vals[(size_t)m * 32 + tid];
+        s_i[tid] = out_ids[(size_t)m * 32 + tid];
+    }
+    __syncthreads();
+
+    for (int i = tid; i < vocab; i += 512) {
+        const float v = row[i];
+        if (v > lb && i != init_i0 && i != init_i1 && i != init_i2) {
+            const int pos = atomicAdd(&s_cnt, 1);
+            if (pos < 1024) {
+                s_v[pos] = v;
+                s_i[pos] = i;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_cand = s_cnt;
+    if (n_cand <= 1024) {
+        float a_v = (tid < n_cand) ? s_v[tid] : NEG_INF;
+        int32_t a_i = (tid < n_cand) ? s_i[tid] : vocab;
+        float b_v = (tid + 512 < n_cand) ? s_v[tid + 512] : NEG_INF;
+        int32_t b_i = (tid + 512 < n_cand) ? s_i[tid + 512] : vocab;
+
+        for (int k = 0; k < 32; ++k) {
+            float bv = a_v;
+            int32_t bi = a_i;
+            if (b_v > bv || (b_v == bv && b_i < bi)) {
+                bv = b_v;
+                bi = b_i;
+            }
+            #pragma unroll
+            for (int s = 16; s >= 1; s >>= 1) {
+                const float ov = __shfl_xor(bv, s, 32);
+                const int32_t oi = __shfl_xor(bi, s, 32);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_wv[wave] = bv;
+                s_wi[wave] = bi;
+            }
+            __syncthreads();
+
+            if (wave == 0) {
+                float wv = (lane < 16) ? s_wv[lane] : NEG_INF;
+                int32_t wi = (lane < 16) ? s_wi[lane] : vocab;
+                #pragma unroll
+                for (int s = 8; s >= 1; s >>= 1) {
+                    const float ov = __shfl_xor(wv, s, 32);
+                    const int32_t oi = __shfl_xor(wi, s, 32);
+                    if (ov > wv || (ov == wv && oi < wi)) {
+                        wv = ov;
+                        wi = oi;
+                    }
+                }
+                if (lane == 0) {
+                    s_best_v = wv;
+                    s_best_i = wi;
+                    out_vals[(size_t)m * 32 + k] = wv;
+                    out_ids[(size_t)m * 32 + k] = wi;
+                }
+            }
+            __syncthreads();
+
+            if (a_i == s_best_i) { a_v = NEG_INF; a_i = vocab; }
+            if (b_i == s_best_i) { b_v = NEG_INF; b_i = vocab; }
+        }
+        return;
+    }
+
+    // Adversarial ultra-rare fallback (>992 elements strictly > lb): exact 32-pass scan
+    for (int k = 0; k < 32; ++k) {
+        float bv = NEG_INF;
+        int32_t bi = vocab;
+        for (int i = tid; i < vocab; i += 512) {
+            const float v = row[i];
+            if (v > bv || (v == bv && i < bi)) {
+                bool taken = false;
+                for (int p = 0; p < k; ++p) {
+                    if (s_i[p] == i) { taken = true; break; }
+                }
+                if (!taken) {
+                    bv = v;
+                    bi = i;
+                }
+            }
+        }
+        #pragma unroll
+        for (int s = 16; s >= 1; s >>= 1) {
+            const float ov = __shfl_xor(bv, s, 32);
+            const int32_t oi = __shfl_xor(bi, s, 32);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wv[wave] = bv;
+            s_wi[wave] = bi;
+        }
+        __syncthreads();
+
+        if (wave == 0) {
+            float wv = (lane < 16) ? s_wv[lane] : NEG_INF;
+            int32_t wi = (lane < 16) ? s_wi[lane] : vocab;
+            #pragma unroll
+            for (int s = 8; s >= 1; s >>= 1) {
+                const float ov = __shfl_xor(wv, s, 32);
+                const int32_t oi = __shfl_xor(wi, s, 32);
+                if (ov > wv || (ov == wv && oi < wi)) {
+                    wv = ov;
+                    wi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_i[k] = wi;
+                out_vals[(size_t)m * 32 + k] = wv;
+                out_ids[(size_t)m * 32 + k] = wi;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // ============================================================================
 // 15. Vision Encoder (mmproj-BF16): Coalesced LDS-staged 64x64 WMMA BF16 GEMM!
 // ============================================================================

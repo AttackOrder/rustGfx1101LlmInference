@@ -29,7 +29,7 @@ For reference, PrismML's ROCm/HIP `llama.cpp` build on Bonsai 2 27B `PQ2_0` meas
 | **126K Context (`--no-mtp`)** | **`126,520 tok`** | **`30.19 tok/s`** | — | **+39.4%** faster (`21.66 → 30.19 tok/s`); **3/3 multi-needle recall** (`~12.4 GB` VRAM!) |
 | Technical Prose (`--mtp 3`) | `48 tok` | **`88.63 tok/s`** | **1.89–2.12×** | **`23.69 ms/verify`** (down from `30.8 ms`; `2.10 tok/v`, bit-exact) |
 | Greenfield Rust Code (`--mtp 3`) | `52 tok` | **`141.16 tok/s`** | **3.02–3.37×** | `78.4%` acc, `3.35 tok/v`, **`23.73 ms/verify`** (SMEM-`x` GEMV + 192-blk GDN) |
-| Code Edit (`--mtp 3`) | `321 tok` | **`166.08 tok/s`** | **3.55–3.96×** | `97.9%` acc, `3.94 tok/v`, **`23.72 ms/verify`** (bit-exact greedy) |
+| Code Edit (`--mtp 3`, hybrid 4-gram+MTP) | `321 tok` | **`182.02 tok/s`** | **3.89–4.34×** | `84.1%` acc, `4.11 tok/v`, **`22.58 ms/verify`** (bit-exact greedy; up from `166.1 tok/s`) |
 | Code Edit (`--no-mtp --lookup 4`) | `321 tok` | **`187.82 tok/s`** | **4.01–4.48×** | Zero-weight n-gram drafting (`80.1%` acc, `4.20 tok/v`, **`22.36 ms/verify`**) |
 | Multimodal Vision + Text (`--mtp 3`) | `281 tok` | **`117.98 tok/s`** | **2.52–2.82×** | `512×512` image (`259.6 ms` ViT encode, `92.1%` acceptance) |
 
@@ -57,9 +57,9 @@ For reference, PrismML's ROCm/HIP `llama.cpp` build on Bonsai 2 27B `PQ2_0` meas
 - **Wave32 Tile-Major `PQ2_0` Layout & FP16 Bit-Trick**: Repacks PrismML `block_pq2_0` ternary weights into `[N/16, nb, 2, 16, 4]` on load using Rayon, enabling coalesced 64-bit loads and branchless `0x64006400` FP16 bit-trick dequantization directly into `v_pk_fma_f16` / RDNA 3 `1×2` 8-wave FP16 WMMA.
 - **In-Register FWHT-1024 & Kernel Fusion**: Wave32 Fast Walsh-Hadamard Transform fused with RMSNorm, SiLU×Gate, and `gdn_v_grouped` head permutations.
 - **Hybrid 48 Gated DeltaNet + 16 Full Attention Trunk**: Single-pass register-resident FP16-state GDN recurrence, fused Conv1D + FP16 `ssm_alpha_beta`, IMROPE (`[11, 11, 10, 0]`), **Q8_0 KV cache** (enabling full **128K context (`-c 131072`)** inside 16 GB VRAM), adaptive Split-K GQA 6:1 decode, and zero-spill `< 32 KB` LDS RDNA 3 FP16 WMMA FlashAttention-2 prefill.
-- **Native MTP Speculative Decoding + Prompt-Lookup + HIP Graphs**: `blk.64` Q4_0 drafter (FP16 bit-trick `v_dot2_f32_f16`, split Q/KV for 7× faster prompt catch-up, HIP-Graphed `m = 1` draft steps), zero-weight `--lookup` n-gram drafting, GDN rollback snapshots, and full decode/verify HIP Graph capture/replay.
+- **Native Hybrid Prompt-Lookup + MTP Speculative Decoding + GPU Top-32 Sampling + HIP Graphs**: `blk.64` Q4_0 drafter (FP16 bit-trick `v_dot2_f32_f16`, split Q/KV for 7× faster prompt catch-up, HIP-Graphed `m = 1` draft steps), automatic 4-gram hybrid prompt-lookup inside `--mtp` (plus standalone `--lookup`), exact GPU `topk32_vocab_f32` kernel for lossless `temp > 0` rejection sampling (`256 B` pinned DMA instead of `~1–5 MB` logit downloads), GDN rollback snapshots, and full decode/verify HIP Graph capture/replay.
 - **Multimodal BF16 Vision Encoder**: 27-layer BF16 WMMA ViT, temporal patch fusion, bilinear `48×48` positional embedding resize, 2D RoPE, 2×2 spatial merger, and 3D M-RoPE injection.
-- **OpenAI-Compatible Agent HTTP Server (`--serve`)**: Zero-async `TcpListener` server exposing `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`, with SSE streaming, exact Qwen3.5 `<think>` + `<tool_call>` XML/JSON parsing, multimodal `image_url` data URLs, and **in-place KV + Gated DeltaNet + MTP prefix caching** across multi-turn agent loops.
+- **OpenAI-Compatible Agent HTTP Server (`--serve`)**: Zero-async `TcpListener` server exposing `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`, with SSE streaming, exact Qwen3.5 `<think>` + `<tool_call>` XML/JSON parsing, multimodal `image_url` data URLs, **in-place KV + Gated DeltaNet + MTP prefix caching** across multi-turn agent loops, and a **lazy `ctx=2048` short-context side slot (`chat:side`)** so background title/follow-up calls never evict the primary long-context cache.
 
 ---
 

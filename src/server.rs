@@ -11,8 +11,8 @@
 use crate::hip::HipContext;
 use crate::model::{
     BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, argmax_logits_gpu, decode_step_m1,
-    draft_prompt_lookup, forward_mtp_step, forward_trunk_from_x, launch_embed_tokens,
-    verify_batch_mtp,
+    draft_prompt_lookup, draft_prompt_lookup_strong, forward_mtp_step, forward_trunk_from_x,
+    launch_embed_tokens, topk32_logits_gpu, verify_batch_mtp,
 };
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
@@ -49,6 +49,8 @@ struct PrefixCache {
     tokens: Vec<u32>,
     mtp_active: bool,
     mtp_h_saved: usize,
+    last_was_stream: bool,
+    last_had_tools: bool,
 }
 
 impl PrefixCache {
@@ -57,6 +59,8 @@ impl PrefixCache {
             tokens: Vec::new(),
             mtp_active: false,
             mtp_h_saved: 0,
+            last_was_stream: false,
+            last_had_tools: false,
         }
     }
 
@@ -64,6 +68,8 @@ impl PrefixCache {
         self.tokens.clear();
         self.mtp_active = false;
         self.mtp_h_saved = 0;
+        self.last_was_stream = false;
+        self.last_had_tools = false;
     }
 }
 
@@ -93,6 +99,7 @@ pub fn run_server(
         );
     }
     let mut cache = PrefixCache::empty();
+    let mut short_slot: Option<(BonsaiState, PrefixCache)> = None;
     let mut req_counter: u64 = 1;
 
     let listener = TcpListener::bind(&cfg.bind_addr)
@@ -171,6 +178,7 @@ pub fn run_server(
                     vision.as_ref(),
                     &mut state,
                     &mut cache,
+                    &mut short_slot,
                     &cfg,
                 ) {
                     let _ = write_json_error(&mut stream, status, "invalid_request_error", &msg);
@@ -1137,6 +1145,7 @@ struct GenStats {
     spec_drafted: usize,
     spec_accepted: usize,
     spec_verify_calls: usize,
+    spec_lookup_rounds: usize,
 }
 
 fn load_image_from_url(
@@ -1249,6 +1258,7 @@ where
     let mut spec_drafted: usize = 0;
     let mut spec_accepted: usize = 0;
     let mut spec_verify_calls: usize = 0;
+    let mut spec_lookup_rounds: usize = 0;
 
     // Check if we can reuse the in-place KV + GDN + MTP prefix cache (text-only continuation)
     let can_reuse = encoded_img.is_none()
@@ -1287,6 +1297,7 @@ where
                 Some(&catchup_toks),
                 h_saved_ptr,
                 &catchup_pos,
+                false,
                 false,
             )
             .map_err(|e| (500, e))?;
@@ -1389,6 +1400,7 @@ where
                     h_ptr,
                     &prefill_positions[start + 1..catchup_end + 1],
                     false,
+                    false,
                 )
                 .map_err(|e| (500, e))?;
             }
@@ -1414,9 +1426,14 @@ where
         min_p: params.min_p,
         seed: params.seed,
     });
+    let use_gpu_topk = sampler.supports_gpu_topk();
 
-    let mut next_tok = if params.temperature <= 1e-6 {
+    let mut next_tok = if greedy {
         argmax_logits_gpu(hip, state, 1).map_err(|e| (500, e))?[0]
+    } else if use_gpu_topk {
+        topk32_logits_gpu(hip, state, 1).map_err(|e| (500, e))?;
+        let (vals, ids) = state.topk_row(0);
+        sampler.sample_from_topk(vals, ids)
     } else {
         hip.download(&mut state.host_logits, &state.logits)
             .map_err(|e| (500, e))?;
@@ -1467,24 +1484,29 @@ where
     } else {
         let mut pending_mtp_toks: Vec<u32> = vec![next_tok];
         let mut pending_mtp_pos: Vec<[i32; 3]> = vec![[cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]];
-        let mut lookup_hist: Vec<u32> = if active_lookup > 0 {
+        let mut lookup_hist: Vec<u32> = if active_lookup > 0 || active_mtp > 0 {
             prompt_tokens.to_vec()
         } else {
             Vec::new()
         };
+        let mut lookup_cooldown: usize = 0;
 
         loop {
             if generated_tokens >= params.max_tokens {
                 finish_reason = "length";
                 break;
             }
-            if state.kv_pos + active_mtp.max(active_lookup) + 1 >= state.max_ctx {
+            let max_step_draft = if active_mtp > 0 {
+                MAX_MTP_DRAFT
+            } else {
+                active_lookup
+            };
+            if state.kv_pos + max_step_draft + 1 >= state.max_ctx {
                 finish_reason = "length";
                 break;
             }
 
             if active_mtp == 0 && active_lookup == 0 {
-                let greedy = params.temperature <= 1e-6;
                 let pos = [cur_mrope_pos, cur_mrope_pos, cur_mrope_pos];
                 let maybe_id = decode_step_m1(
                     hip,
@@ -1493,6 +1515,7 @@ where
                     next_tok,
                     pos,
                     greedy,
+                    use_gpu_topk,
                     cfg.use_graph,
                 )
                 .map_err(|e| (500, e))?;
@@ -1503,6 +1526,9 @@ where
 
                 next_tok = if let Some(id) = maybe_id {
                     id
+                } else if use_gpu_topk {
+                    let (vals, ids) = state.topk_row(0);
+                    sampler.sample_from_topk(vals, ids)
                 } else {
                     hip.download(&mut state.host_logits, &state.logits)
                         .map_err(|e| (500, e))?;
@@ -1526,6 +1552,7 @@ where
                         next_tok,
                         pos,
                         greedy,
+                        use_gpu_topk,
                         cfg.use_graph,
                     )
                     .map_err(|e| (500, e))?;
@@ -1536,6 +1563,9 @@ where
                     cur_mrope_pos += 1;
                     next_tok = if let Some(id) = maybe_id {
                         id
+                    } else if use_gpu_topk {
+                        let (vals, ids) = state.topk_row(0);
+                        sampler.sample_from_topk(vals, ids)
                     } else {
                         hip.download(&mut state.host_logits, &state.logits)
                             .map_err(|e| (500, e))?;
@@ -1567,6 +1597,8 @@ where
                         state,
                         &verify_toks,
                         &verify_pos,
+                        greedy,
+                        use_gpu_topk,
                         cfg.use_graph,
                     )
                     .map_err(|e| (500, e))?;
@@ -1581,6 +1613,25 @@ where
                             }
                         }
                         target_ids[n_acc]
+                    } else if use_gpu_topk {
+                        let mut rej_tok: Option<u32> = None;
+                        for j in 0..k_draft {
+                            let (vals, ids) = state.topk_row(j);
+                            if let Some(repl) = sampler.verify_draft_stochastic_from_topk(
+                                vals, ids, drafts[j], None,
+                            ) {
+                                rej_tok = Some(repl);
+                                break;
+                            }
+                            n_acc += 1;
+                        }
+                        match rej_tok {
+                            Some(t) => t,
+                            None => {
+                                let (vals, ids) = state.topk_row(k_draft);
+                                sampler.sample_from_topk(vals, ids)
+                            }
+                        }
                     } else {
                         hip.download(
                             &mut state.host_logits_batch[..m_verify * N_VOCAB],
@@ -1605,25 +1656,8 @@ where
                     };
                     spec_accepted += n_acc;
 
-                    if n_acc < k_draft {
-                        state.kv_pos = kv_before + 1 + n_acc;
-                        state
-                            .rollback_gdn_to_slot(hip, n_acc)
-                            .map_err(|e| (500, e))?;
-                    }
-
-                    if encoded_img.is_none() {
-                        cache.tokens.push(next_tok);
-                        for j in 0..n_acc {
-                            cache.tokens.push(drafts[j]);
-                        }
-                    }
-                    lookup_hist.push(next_tok);
-                    for j in 0..n_acc {
-                        lookup_hist.push(drafts[j]);
-                    }
-
                     let mut stopped = false;
+                    let mut n_commit = 0usize;
                     for j in 0..n_acc {
                         if generated_tokens >= params.max_tokens {
                             finish_reason = "length";
@@ -1635,6 +1669,7 @@ where
                             stopped = true;
                             break;
                         }
+                        n_commit += 1;
                     }
                     if !stopped {
                         if generated_tokens >= params.max_tokens {
@@ -1646,7 +1681,25 @@ where
                         }
                     }
 
-                    cur_mrope_pos += (1 + n_acc) as i32;
+                    if n_commit < k_draft {
+                        state.kv_pos = kv_before + 1 + n_commit;
+                        state
+                            .rollback_gdn_to_slot(hip, n_commit)
+                            .map_err(|e| (500, e))?;
+                    }
+
+                    if encoded_img.is_none() {
+                        cache.tokens.push(next_tok);
+                        for j in 0..n_commit {
+                            cache.tokens.push(drafts[j]);
+                        }
+                    }
+                    lookup_hist.push(next_tok);
+                    for j in 0..n_commit {
+                        lookup_hist.push(drafts[j]);
+                    }
+
+                    cur_mrope_pos += (1 + n_commit) as i32;
                     next_tok = bonus_tok;
 
                     if stopped {
@@ -1656,56 +1709,66 @@ where
             } else {
                 let mtp_kv_base = state.mtp_kv_pos;
                 let n_lead = pending_mtp_toks.len();
-                let mut drafts: Vec<u32> = Vec::with_capacity(active_mtp);
-                let mut draft_probs: Vec<Vec<(u32, f32)>> = if greedy {
+
+                // Hybrid Prompt-Lookup + MTP drafting:
+                // Try high-confidence 4-gram/3-gram prompt lookup first (up to MAX_MTP_DRAFT=4 tokens).
+                // On hit, flush pending trunk states to blk.64 KV-only (~0.08 ms) instead of running
+                // 3x blk.64 full draft passes (~2.85 ms) and verify up to 4 copied tokens in one pass!
+                let avail_k = MAX_MTP_DRAFT.min(state.max_ctx.saturating_sub(state.kv_pos + 2));
+                let hybrid_drafts = if lookup_cooldown == 0 && avail_k >= 2 {
+                    draft_prompt_lookup_strong(&lookup_hist, next_tok, avail_k, 2, |t| {
+                        tok.is_stop_token(t)
+                    })
+                } else {
                     Vec::new()
-                } else {
-                    Vec::with_capacity(active_mtp)
                 };
+                if lookup_cooldown > 0 {
+                    lookup_cooldown -= 1;
+                }
+                let used_lookup = !hybrid_drafts.is_empty();
 
-                let h_saved_ptr = state.mtp_h_saved.ptr();
-                let d0_argmax = forward_mtp_step(
-                    hip,
-                    model,
-                    state,
-                    Some(&pending_mtp_toks),
-                    h_saved_ptr,
-                    &pending_mtp_pos,
-                    true,
-                )
-                .map_err(|e| (500, e))?
-                .unwrap();
-                let d0 = if greedy {
-                    d0_argmax
-                } else {
-                    hip.download(&mut state.host_logits, &state.logits)
-                        .map_err(|e| (500, e))?;
-                    let (d, qp) = sampler.sample_with_probs(&state.host_logits);
-                    draft_probs.push(qp);
-                    d
-                };
-                drafts.push(d0);
+                let mut drafts: Vec<u32>;
+                let mut draft_probs: Vec<Vec<(u32, f32)>> = Vec::new();
 
-                let mut last_draft = d0;
-                let mut chain_pos = pending_mtp_pos.last().unwrap()[0] + 1;
-                for _s in 1..active_mtp {
-                    if tok.is_stop_token(last_draft) {
-                        break;
-                    }
-                    let h_out_ptr = state.mtp_h_out.ptr();
-                    let dn_argmax = forward_mtp_step(
+                if used_lookup {
+                    let h_saved_ptr = state.mtp_h_saved.ptr();
+                    forward_mtp_step(
                         hip,
                         model,
                         state,
-                        Some(&[last_draft]),
-                        h_out_ptr,
-                        &[[chain_pos, chain_pos, chain_pos]],
-                        true,
+                        Some(&pending_mtp_toks),
+                        h_saved_ptr,
+                        &pending_mtp_pos,
+                        false,
+                        false,
                     )
-                    .map_err(|e| (500, e))?
-                    .unwrap();
-                    let d_next = if greedy {
-                        dn_argmax
+                    .map_err(|e| (500, e))?;
+                    drafts = hybrid_drafts;
+                    spec_lookup_rounds += 1;
+                } else {
+                    drafts = Vec::with_capacity(active_mtp);
+                    if !greedy {
+                        draft_probs.reserve(active_mtp);
+                    }
+                    let h_saved_ptr = state.mtp_h_saved.ptr();
+                    let d0_opt = forward_mtp_step(
+                        hip,
+                        model,
+                        state,
+                        Some(&pending_mtp_toks),
+                        h_saved_ptr,
+                        &pending_mtp_pos,
+                        true,
+                        use_gpu_topk,
+                    )
+                    .map_err(|e| (500, e))?;
+                    let d0 = if greedy {
+                        d0_opt.unwrap()
+                    } else if use_gpu_topk {
+                        let (vals, ids) = state.topk_row(0);
+                        let (d, qp) = sampler.sample_with_probs_from_topk(vals, ids);
+                        draft_probs.push(qp);
+                        d
                     } else {
                         hip.download(&mut state.host_logits, &state.logits)
                             .map_err(|e| (500, e))?;
@@ -1713,9 +1776,44 @@ where
                         draft_probs.push(qp);
                         d
                     };
-                    drafts.push(d_next);
-                    last_draft = d_next;
-                    chain_pos += 1;
+                    drafts.push(d0);
+
+                    let mut last_draft = d0;
+                    let mut chain_pos = pending_mtp_pos.last().unwrap()[0] + 1;
+                    for _s in 1..active_mtp {
+                        if tok.is_stop_token(last_draft) {
+                            break;
+                        }
+                        let h_out_ptr = state.mtp_h_out.ptr();
+                        let dn_opt = forward_mtp_step(
+                            hip,
+                            model,
+                            state,
+                            Some(&[last_draft]),
+                            h_out_ptr,
+                            &[[chain_pos, chain_pos, chain_pos]],
+                            true,
+                            use_gpu_topk,
+                        )
+                        .map_err(|e| (500, e))?;
+                        let d_next = if greedy {
+                            dn_opt.unwrap()
+                        } else if use_gpu_topk {
+                            let (vals, ids) = state.topk_row(0);
+                            let (d, qp) = sampler.sample_with_probs_from_topk(vals, ids);
+                            draft_probs.push(qp);
+                            d
+                        } else {
+                            hip.download(&mut state.host_logits, &state.logits)
+                                .map_err(|e| (500, e))?;
+                            let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                            draft_probs.push(qp);
+                            d
+                        };
+                        drafts.push(d_next);
+                        last_draft = d_next;
+                        chain_pos += 1;
+                    }
                 }
 
                 let k_draft = drafts.len();
@@ -1739,6 +1837,8 @@ where
                     state,
                     &verify_toks,
                     &verify_pos,
+                    greedy,
+                    use_gpu_topk,
                     cfg.use_graph,
                 )
                 .map_err(|e| (500, e))?;
@@ -1753,6 +1853,33 @@ where
                         }
                     }
                     target_ids[n_acc]
+                } else if use_gpu_topk {
+                    let mut rej_tok: Option<u32> = None;
+                    for j in 0..k_draft {
+                        let (vals, ids) = state.topk_row(j);
+                        let dp = if used_lookup {
+                            None
+                        } else {
+                            Some(draft_probs[j].as_slice())
+                        };
+                        if let Some(repl) = sampler.verify_draft_stochastic_from_topk(
+                            vals,
+                            ids,
+                            drafts[j],
+                            dp,
+                        ) {
+                            rej_tok = Some(repl);
+                            break;
+                        }
+                        n_acc += 1;
+                    }
+                    match rej_tok {
+                        Some(t) => t,
+                        None => {
+                            let (vals, ids) = state.topk_row(k_draft);
+                            sampler.sample_from_topk(vals, ids)
+                        }
+                    }
                 } else {
                     hip.download(
                         &mut state.host_logits_batch[..m_verify * N_VOCAB],
@@ -1762,11 +1889,12 @@ where
                     let mut rej_tok: Option<u32> = None;
                     for j in 0..k_draft {
                         let row = &state.host_logits_batch[j * N_VOCAB..(j + 1) * N_VOCAB];
-                        if let Some(repl) = sampler.verify_draft_stochastic(
-                            row,
-                            drafts[j],
-                            Some(&draft_probs[j]),
-                        ) {
+                        let dp = if used_lookup {
+                            None
+                        } else {
+                            Some(draft_probs[j].as_slice())
+                        };
+                        if let Some(repl) = sampler.verify_draft_stochastic(row, drafts[j], dp) {
                             rej_tok = Some(repl);
                             break;
                         }
@@ -1780,43 +1908,12 @@ where
                     }
                 };
                 spec_accepted += n_acc;
-
-                if n_acc < k_draft {
-                    state.kv_pos = kv_before + 1 + n_acc;
-                    state
-                        .rollback_gdn_to_slot(hip, n_acc)
-                        .map_err(|e| (500, e))?;
+                if used_lookup && n_acc == 0 {
+                    lookup_cooldown = 2;
                 }
-                state.mtp_kv_pos = mtp_kv_base + n_lead;
-
-                // Record committed trunk tokens & saved MTP hidden states
-                if encoded_img.is_none() {
-                    cache.tokens.push(next_tok);
-                    for j in 0..n_acc {
-                        cache.tokens.push(drafts[j]);
-                    }
-                    cache.mtp_h_saved = n_acc + 1;
-                }
-
-                pending_mtp_toks.clear();
-                pending_mtp_pos.clear();
-                for j in 0..n_acc {
-                    pending_mtp_toks.push(drafts[j]);
-                    let p = cur_mrope_pos + 1 + j as i32;
-                    pending_mtp_pos.push([p, p, p]);
-                }
-                pending_mtp_toks.push(bonus_tok);
-                let p_last = cur_mrope_pos + 1 + n_acc as i32;
-                pending_mtp_pos.push([p_last, p_last, p_last]);
-
-                hip.copy_d2d(
-                    state.mtp_h_saved.ptr(),
-                    state.h_nextn.ptr(),
-                    (n_acc + 1) * N_EMBD * 4,
-                )
-                .map_err(|e| (500, e))?;
 
                 let mut stopped = false;
+                let mut n_commit = 0usize;
                 for j in 0..n_acc {
                     if generated_tokens >= params.max_tokens {
                         finish_reason = "length";
@@ -1828,6 +1925,7 @@ where
                         stopped = true;
                         break;
                     }
+                    n_commit += 1;
                 }
                 if !stopped {
                     if generated_tokens >= params.max_tokens {
@@ -1839,7 +1937,47 @@ where
                     }
                 }
 
-                cur_mrope_pos += (1 + n_acc) as i32;
+                if n_commit < k_draft {
+                    state.kv_pos = kv_before + 1 + n_commit;
+                    state
+                        .rollback_gdn_to_slot(hip, n_commit)
+                        .map_err(|e| (500, e))?;
+                }
+                state.mtp_kv_pos = mtp_kv_base + n_lead;
+
+                // Record committed trunk tokens & saved MTP hidden states (only actually emitted
+                // drafts so prefix cache stays aligned even on mid-batch max_tokens/stop cutoffs)
+                if encoded_img.is_none() {
+                    cache.tokens.push(next_tok);
+                    for j in 0..n_commit {
+                        cache.tokens.push(drafts[j]);
+                    }
+                    cache.mtp_h_saved = n_commit + 1;
+                }
+                lookup_hist.push(next_tok);
+                for j in 0..n_commit {
+                    lookup_hist.push(drafts[j]);
+                }
+
+                pending_mtp_toks.clear();
+                pending_mtp_pos.clear();
+                for j in 0..n_commit {
+                    pending_mtp_toks.push(drafts[j]);
+                    let p = cur_mrope_pos + 1 + j as i32;
+                    pending_mtp_pos.push([p, p, p]);
+                }
+                pending_mtp_toks.push(bonus_tok);
+                let p_last = cur_mrope_pos + 1 + n_commit as i32;
+                pending_mtp_pos.push([p_last, p_last, p_last]);
+
+                hip.copy_d2d(
+                    state.mtp_h_saved.ptr(),
+                    state.h_nextn.ptr(),
+                    (n_commit + 1) * N_EMBD * 4,
+                )
+                .map_err(|e| (500, e))?;
+
+                cur_mrope_pos += (1 + n_commit) as i32;
                 next_tok = bonus_tok;
 
                 if stopped {
@@ -1889,6 +2027,7 @@ where
         spec_drafted,
         spec_accepted,
         spec_verify_calls,
+        spec_lookup_rounds,
     })
 }
 
@@ -1907,6 +2046,7 @@ fn handle_chat_completions(
     vision: Option<&VisionEncoder>,
     state: &mut BonsaiState,
     cache: &mut PrefixCache,
+    short_slot: &mut Option<(BonsaiState, PrefixCache)>,
     cfg: &ServerConfig,
 ) -> Result<(), (u16, String)> {
     let req: ChatCompletionsReq = serde_json::from_slice(body)
@@ -1972,14 +2112,66 @@ fn handle_chat_completions(
     let param_types = build_tool_param_types(req.tools.as_deref());
     let created = unix_timestamp();
 
+    // Protect the primary long-context KV + GDN + MTP prefix cache from short unrelated
+    // background utility requests (e.g. chat UI title generation or follow-up suggestions)
+    // by routing them onto a lazy-allocated ctx=2048 side slot (~0.33 GB VRAM).
+    let matches_primary = encoded_img.is_none()
+        && !cache.tokens.is_empty()
+        && prompt_tokens.len() > cache.tokens.len()
+        && cache.tokens.len() == state.kv_pos
+        && prompt_tokens[..cache.tokens.len()] == cache.tokens[..];
+    let want_side_slot = encoded_img.is_none()
+        && !matches_primary
+        && prompt_tokens.len() <= 1536
+        && !has_tools
+        && ((cache.last_was_stream && !req.stream && cache.tokens.len() >= 200)
+            || (cache.tokens.len() >= 2048 && (!req.stream || cache.last_had_tools)));
+
+    let mut use_side_slot = false;
+    if want_side_slot {
+        if short_slot.is_none() {
+            let has_vram = hip
+                .mem_info()
+                .map(|(free, _)| free >= 550_000_000)
+                .unwrap_or(false);
+            if has_vram {
+                match BonsaiState::new(hip, 2048, 256, false, false, cfg.fp32_ssm) {
+                    Ok(s) => {
+                        if let Ok((free, total)) = hip.mem_info() {
+                            eprintln!(
+                                "[state] Allocated short-context side slot (ctx=2048) to protect primary prefix cache (VRAM used: {:.2} GB, free: {:.2} GB)",
+                                (total - free) as f64 / 1e9,
+                                free as f64 / 1e9
+                            );
+                        }
+                        *short_slot = Some((s, PrefixCache::empty()));
+                    }
+                    Err(e) => {
+                        eprintln!("[state] Short-context side slot allocation skipped: {e}");
+                    }
+                }
+            }
+        }
+        if short_slot.is_some() {
+            use_side_slot = true;
+        }
+    }
+
+    let (active_state, active_cache, log_kind) = if use_side_slot {
+        let (ss, sc) = short_slot.as_mut().unwrap();
+        (ss, sc, "chat:side")
+    } else {
+        (state, cache, "chat")
+    };
+
     if !req.stream {
         let mut full_raw = String::new();
         let stats = run_generation(
             hip,
             model,
             tok,
-            state,
-            cache,
+            active_state,
+            active_cache,
             &prompt_tokens,
             encoded_img.as_ref(),
             &params,
@@ -1989,6 +2181,10 @@ fn handle_chat_completions(
                 true
             },
         )?;
+        if encoded_img.is_none() {
+            active_cache.last_was_stream = false;
+            active_cache.last_had_tools = has_tools;
+        }
 
         let parsed = parse_assistant_output(
             &full_raw,
@@ -2045,7 +2241,7 @@ fn handle_chat_completions(
                 }
             }
         });
-        log_request("chat", &stats, false, finish_reason, n_tools, &logged_tcs);
+        log_request(log_kind, &stats, false, finish_reason, n_tools, &logged_tcs);
         let _ = write_json_response(stream, 200, &resp);
         return Ok(());
     }
@@ -2134,8 +2330,8 @@ fn handle_chat_completions(
         hip,
         model,
         tok,
-        state,
-        cache,
+        active_state,
+        active_cache,
         &prompt_tokens,
         encoded_img.as_ref(),
         &params,
@@ -2351,7 +2547,12 @@ fn handle_chat_completions(
         let _ = write_sse_done(stream);
     }
 
-    log_request("chat", &stats, true, final_finish_reason, n_tools, &logged_tcs);
+    if encoded_img.is_none() {
+        active_cache.last_was_stream = true;
+        active_cache.last_had_tools = has_tools;
+    }
+
+    log_request(log_kind, &stats, true, final_finish_reason, n_tools, &logged_tcs);
     Ok(())
 }
 
@@ -2537,10 +2738,19 @@ fn log_request(
             let acc_pct = 100.0 * (stats.spec_accepted as f64) / (stats.spec_drafted as f64);
             let tv = (stats.spec_accepted + stats.spec_verify_calls) as f64
                 / (stats.spec_verify_calls as f64);
-            format!(
-                " | {}={} (acc={:.0}%, {:.2}t/v)",
-                stats.spec_tag, stats.spec_k, acc_pct, tv
-            )
+            if stats.spec_lookup_rounds > 0 {
+                let lk_pct = 100.0 * (stats.spec_lookup_rounds as f64)
+                    / (stats.spec_verify_calls as f64);
+                format!(
+                    " | {}={}+lk (acc={:.0}%, {:.2}t/v, lk={:.0}%)",
+                    stats.spec_tag, stats.spec_k, acc_pct, tv, lk_pct
+                )
+            } else {
+                format!(
+                    " | {}={} (acc={:.0}%, {:.2}t/v)",
+                    stats.spec_tag, stats.spec_k, acc_pct, tv
+                )
+            }
         } else {
             format!(" | {}={}", stats.spec_tag, stats.spec_k)
         }

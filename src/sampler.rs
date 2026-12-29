@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub const GPU_TOPK_MAX: usize = 32;
+
 pub struct SamplerConfig {
     pub temperature: f32,
     pub top_k: usize,
@@ -147,6 +149,78 @@ impl Sampler {
         probs[0].0
     }
 
+    #[inline]
+    pub fn supports_gpu_topk(&self) -> bool {
+        self.cfg.temperature > 1e-6 && self.cfg.top_k >= 1 && self.cfg.top_k <= GPU_TOPK_MAX
+    }
+
+    /// Compute normalized filtered probability distribution `(token_id, prob)` from
+    /// pre-sorted GPU top-32 `(vals, ids)`. Exact match to `filtered_probs` for `1 <= top_k <= 32`.
+    pub fn filtered_probs_from_topk(&self, vals: &[f32], ids: &[i32]) -> Vec<(u32, f32)> {
+        if self.cfg.temperature <= 1e-6 {
+            return vec![(ids[0] as u32, 1.0f32)];
+        }
+        let k = self.cfg.top_k.min(vals.len()).min(ids.len());
+        let inv_t = 1.0 / self.cfg.temperature;
+        let max_l = vals[0];
+        let mut probs: Vec<(u32, f32)> = Vec::with_capacity(k);
+        let mut sum = 0.0f32;
+        for j in 0..k {
+            let p = ((vals[j] - max_l) * inv_t).exp();
+            probs.push((ids[j] as u32, p));
+            sum += p;
+        }
+        if sum > 0.0 {
+            for (_, p) in &mut probs {
+                *p /= sum;
+            }
+        }
+
+        if self.cfg.min_p > 0.0 {
+            let thresh = probs[0].1 * self.cfg.min_p;
+            probs.retain(|x| x.1 >= thresh);
+        }
+
+        if self.cfg.top_p < 1.0 {
+            let mut cum = 0.0f32;
+            let mut keep = 0usize;
+            for (_, p) in &probs {
+                cum += *p;
+                keep += 1;
+                if cum >= self.cfg.top_p {
+                    break;
+                }
+            }
+            probs.truncate(keep.max(1));
+        }
+
+        let norm: f32 = probs.iter().map(|x| x.1).sum();
+        if norm > 0.0 {
+            for (_, p) in &mut probs {
+                *p /= norm;
+            }
+        }
+        probs
+    }
+
+    pub fn sample_from_topk(&mut self, vals: &[f32], ids: &[i32]) -> u32 {
+        if self.cfg.temperature <= 1e-6 {
+            return ids[0] as u32;
+        }
+        let probs = self.filtered_probs_from_topk(vals, ids);
+        self.sample_from_probs(&probs)
+    }
+
+    pub fn sample_with_probs_from_topk(
+        &mut self,
+        vals: &[f32],
+        ids: &[i32],
+    ) -> (u32, Vec<(u32, f32)>) {
+        let probs = self.filtered_probs_from_topk(vals, ids);
+        let tok = self.sample_from_probs(&probs);
+        (tok, probs)
+    }
+
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
         if self.cfg.temperature <= 1e-6 {
             return Self::argmax(logits);
@@ -162,19 +236,12 @@ impl Sampler {
         (tok, probs)
     }
 
-    /// Lossless speculative rejection sampling (Leviathan et al. 2023):
-    ///   - `draft_probs = Some(q)`: stochastic draft `d ~ q`, accepts with `min(1, p(d)/q(d))`,
-    ///     else samples from normalized `max(0, p(x) - q(x))`.
-    ///   - `draft_probs = None`: deterministic draft `q(x) = 1[x == d]` (e.g. prompt-lookup),
-    ///     accepts with `p(d)`, else samples from normalized `p(x)` for `x != d`.
-    /// Returns `None` if `draft_tok` is accepted, or `Some(replacement_tok)` if rejected.
-    pub fn verify_draft_stochastic(
+    fn verify_draft_stochastic_probs(
         &mut self,
-        target_logits: &[f32],
+        p: &[(u32, f32)],
         draft_tok: u32,
         draft_probs: Option<&[(u32, f32)]>,
     ) -> Option<u32> {
-        let p = self.filtered_probs(target_logits);
         let p_d = p
             .iter()
             .find(|&&(id, _)| id == draft_tok)
@@ -197,7 +264,7 @@ impl Sampler {
         // Sample replacement from exact residual distribution norm(max(0, p(x) - q(x)))
         let mut res: Vec<(u32, f32)> = Vec::with_capacity(p.len());
         let mut res_sum = 0.0f32;
-        for &(id, pi) in &p {
+        for &(id, pi) in p {
             let qi = match draft_probs {
                 Some(q) => q
                     .iter()
@@ -229,7 +296,34 @@ impl Sampler {
             }
             Some(res[0].0)
         } else {
-            Some(self.sample_from_probs(&p))
+            Some(self.sample_from_probs(p))
         }
+    }
+
+    /// Lossless speculative rejection sampling (Leviathan et al. 2023):
+    ///   - `draft_probs = Some(q)`: stochastic draft `d ~ q`, accepts with `min(1, p(d)/q(d))`,
+    ///     else samples from normalized `max(0, p(x) - q(x))`.
+    ///   - `draft_probs = None`: deterministic draft `q(x) = 1[x == d]` (e.g. prompt-lookup),
+    ///     accepts with `p(d)`, else samples from normalized `p(x)` for `x != d`.
+    /// Returns `None` if `draft_tok` is accepted, or `Some(replacement_tok)` if rejected.
+    pub fn verify_draft_stochastic(
+        &mut self,
+        target_logits: &[f32],
+        draft_tok: u32,
+        draft_probs: Option<&[(u32, f32)]>,
+    ) -> Option<u32> {
+        let p = self.filtered_probs(target_logits);
+        self.verify_draft_stochastic_probs(&p, draft_tok, draft_probs)
+    }
+
+    pub fn verify_draft_stochastic_from_topk(
+        &mut self,
+        target_vals: &[f32],
+        target_ids: &[i32],
+        draft_tok: u32,
+        draft_probs: Option<&[(u32, f32)]>,
+    ) -> Option<u32> {
+        let p = self.filtered_probs_from_topk(target_vals, target_ids);
+        self.verify_draft_stochastic_probs(&p, draft_tok, draft_probs)
     }
 }

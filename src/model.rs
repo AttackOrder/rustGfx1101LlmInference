@@ -27,6 +27,7 @@ pub const SSM_CONV_K: usize = 4;
 pub const FULL_ATTN_INTERVAL: usize = 4;
 pub const RMS_EPS: f32 = 1e-6;
 pub const MAX_MTP_DRAFT: usize = 4; // max verify batch = 1 + MAX_MTP_DRAFT = 5
+pub const TOPK_GPU: usize = 32;
 
 pub enum LayerWeights {
     GatedDeltaNet {
@@ -129,6 +130,8 @@ pub struct BonsaiState {
     pub kv_pos_dev: DeviceBuf,
     pub mtp_kv_pos_dev: DeviceBuf,
     pub argmax_dev: DeviceBuf,
+    pub topk_vals_dev: DeviceBuf,
+    pub topk_ids_dev: DeviceBuf,
 
     // MTP scratch (sized for max_batch so prompt catch-up works in one batch!)
     pub mtp_e: DeviceBuf,
@@ -149,6 +152,8 @@ pub struct BonsaiState {
 
     // Pinned host staging
     pub host_argmax: PinnedBuf,
+    pub host_topk_vals: PinnedBuf,
+    pub host_topk_ids: PinnedBuf,
     pub host_small_in: PinnedBuf, // [16] i32 for fast async token/pos/kv_pos upload
     pub host_logits: Vec<f32>,
     pub host_logits_batch: Vec<f32>,
@@ -191,6 +196,7 @@ pub fn register_all_kernels(hip: &mut HipContext) -> Result<(), String> {
         "full_attn_flash_prefill_q8",
         "concat_2_5120",
         "argmax_vocab_f32",
+        "topk32_vocab_f32",
         "bf16_gemm_wmma",
         "vit_layernorm_f32",
         "vit_rope_2d_qkv",
@@ -440,6 +446,8 @@ impl BonsaiState {
             kv_pos_dev: hip.alloc_zeroed(16)?,
             mtp_kv_pos_dev: hip.alloc_zeroed(16)?,
             argmax_dev: hip.alloc(snap_slots * 4)?,
+            topk_vals_dev: hip.alloc(snap_slots * TOPK_GPU * 4)?,
+            topk_ids_dev: hip.alloc(snap_slots * TOPK_GPU * 4)?,
             mtp_e: hip.alloc(mtp_mb * N_EMBD * 4)?,
             mtp_enorm: hip.alloc(mtp_mb * N_EMBD * 4)?,
             mtp_hnorm: hip.alloc(mtp_mb * N_EMBD * 4)?,
@@ -453,6 +461,8 @@ impl BonsaiState {
             graph_mtp_draft_m1: [None, None, None, None],
             graph_mtp_lead_m1: [None, None, None, None],
             host_argmax: hip.alloc_pinned(snap_slots * 4)?,
+            host_topk_vals: hip.alloc_pinned(snap_slots * TOPK_GPU * 4)?,
+            host_topk_ids: hip.alloc_pinned(snap_slots * TOPK_GPU * 4)?,
             host_small_in: hip.alloc_pinned(128)?,
             host_logits: vec![0.0f32; N_VOCAB],
             host_logits_batch: vec![0.0f32; snap_slots * N_VOCAB],
@@ -496,6 +506,14 @@ impl BonsaiState {
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    pub fn topk_row(&self, row: usize) -> (&[f32], &[i32]) {
+        let off = row * TOPK_GPU;
+        let vals = &self.host_topk_vals.as_slice::<f32>(off + TOPK_GPU)[off..off + TOPK_GPU];
+        let ids = &self.host_topk_ids.as_slice::<i32>(off + TOPK_GPU)[off..off + TOPK_GPU];
+        (vals, ids)
     }
 }
 
@@ -738,6 +756,33 @@ fn launch_argmax(hip: &HipContext, logits: *mut c_void, out_ids: *mut c_void, co
         hip.kernel("argmax_vocab_f32"),
         (count as u32, 1, 1),
         (1024, 1, 1),
+        0,
+        &mut args,
+    )
+}
+
+#[inline]
+pub fn launch_topk32(
+    hip: &HipContext,
+    logits: *mut c_void,
+    out_vals: *mut c_void,
+    out_ids: *mut c_void,
+    count: usize,
+) -> Result<(), String> {
+    let mut lp = logits;
+    let mut vp = out_vals;
+    let mut ip = out_ids;
+    let mut vocab = N_VOCAB as i32;
+    let mut args = [
+        arg_ptr(&mut lp),
+        arg_ptr(&mut vp),
+        arg_ptr(&mut ip),
+        arg_ptr(&mut vocab),
+    ];
+    hip.launch(
+        hip.kernel("topk32_vocab_f32"),
+        (count as u32, 1, 1),
+        (512, 1, 1),
         0,
         &mut args,
     )
@@ -1373,7 +1418,8 @@ pub fn forward_trunk_from_x(
     Ok(())
 }
 
-/// Fast HIP-Graph-accelerated single-token decode (greedy or logits)!
+/// Fast HIP-Graph-accelerated single-token decode (greedy, GPU top-32, or raw logits)!
+#[allow(clippy::too_many_arguments)]
 pub fn decode_step_m1(
     hip: &HipContext,
     model: &BonsaiModel,
@@ -1381,6 +1427,7 @@ pub fn decode_step_m1(
     token: u32,
     pos_3d: [i32; 3],
     greedy: bool,
+    use_gpu_topk: bool,
     use_graph: bool,
 ) -> Result<Option<u32>, String> {
     assert!(state.kv_pos + 1 <= state.max_ctx);
@@ -1437,18 +1484,24 @@ pub fn decode_step_m1(
         hip.download_async(out_slice, &state.argmax_dev)?;
         hip.sync()?;
         Ok(Some(state.host_argmax.as_slice::<i32>(1)[0] as u32))
+    } else if use_gpu_topk {
+        topk32_logits_gpu(hip, state, 1)?;
+        Ok(None)
     } else {
         Ok(None)
     }
 }
 
-/// Fast HIP-Graph-accelerated MTP verification pass for M = 2..5 tokens (with GDN snapshots + GPU argmax)!
+/// Fast HIP-Graph-accelerated MTP verification pass for M = 2..5 tokens (with GDN snapshots + GPU argmax or GPU top-32)!
+#[allow(clippy::too_many_arguments)]
 pub fn verify_batch_mtp(
     hip: &HipContext,
     model: &BonsaiModel,
     state: &mut BonsaiState,
     tokens: &[u32],
     pos_3d: &[[i32; 3]],
+    greedy: bool,
+    use_gpu_topk: bool,
     use_graph: bool,
 ) -> Result<Vec<u32>, String> {
     let m = tokens.len();
@@ -1493,15 +1546,22 @@ pub fn verify_batch_mtp(
 
     state.kv_pos += m;
 
-    let out_slice = state.host_argmax.as_mut_slice::<i32>(m);
-    hip.download_async(out_slice, &state.argmax_dev)?;
-    hip.sync()?;
-    Ok(state
-        .host_argmax
-        .as_slice::<i32>(m)
-        .iter()
-        .map(|&x| x as u32)
-        .collect())
+    if greedy {
+        let out_slice = state.host_argmax.as_mut_slice::<i32>(m);
+        hip.download_async(out_slice, &state.argmax_dev)?;
+        hip.sync()?;
+        Ok(state
+            .host_argmax
+            .as_slice::<i32>(m)
+            .iter()
+            .map(|&x| x as u32)
+            .collect())
+    } else if use_gpu_topk {
+        topk32_logits_gpu(hip, state, m)?;
+        Ok(Vec::new())
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 pub fn argmax_logits_gpu(
@@ -1519,6 +1579,28 @@ pub fn argmax_logits_gpu(
         .iter()
         .map(|&x| x as u32)
         .collect())
+}
+
+/// Extract exact sorted top-32 `(vals, ids)` on GPU for `count` rows (`1..=5`) and download
+/// only `count * 256` bytes via pinned memory into `state.host_topk_vals` / `state.host_topk_ids`.
+pub fn topk32_logits_gpu(
+    hip: &HipContext,
+    state: &mut BonsaiState,
+    count: usize,
+) -> Result<(), String> {
+    launch_topk32(
+        hip,
+        state.logits.ptr(),
+        state.topk_vals_dev.ptr(),
+        state.topk_ids_dev.ptr(),
+        count,
+    )?;
+    let n = count * TOPK_GPU;
+    let vals_slice = state.host_topk_vals.as_mut_slice::<f32>(n);
+    hip.download_async(vals_slice, &state.topk_vals_dev)?;
+    let ids_slice = state.host_topk_ids.as_mut_slice::<i32>(n);
+    hip.download_async(ids_slice, &state.topk_ids_dev)?;
+    hip.sync()
 }
 
 /// Fast zero-weight Prompt-Lookup / N-gram drafter (ideal for coding agents, edits & RAG!).
@@ -1555,6 +1637,52 @@ pub fn draft_prompt_lookup(
                     }
                 }
                 if !drafts.is_empty() {
+                    return drafts;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// High-confidence single-pass 4-gram prompt-lookup drafter for Hybrid Lookup+MTP mode.
+/// Requires an exact 4-token match and at least `min_drafts` continuation tokens so
+/// fresh prose/code never suffers false 3-gram hits while copied spans (code edits,
+/// RAG/web-search summaries, tool arguments) draft up to 4 tokens in ~10 us.
+pub fn draft_prompt_lookup_strong(
+    history: &[u32],
+    next_tok: u32,
+    max_k: usize,
+    min_drafts: usize,
+    is_stop: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    let hlen = history.len();
+    if max_k == 0 || min_drafts == 0 || hlen < 4 {
+        return Vec::new();
+    }
+    let q2 = history[hlen - 1];
+    let q1 = history[hlen - 2];
+    let q0 = history[hlen - 3];
+    let min_pos = hlen.saturating_sub(65536);
+    let max_pos = hlen.saturating_sub(4);
+
+    for pos in (min_pos..=max_pos).rev() {
+        if history[pos + 3] == next_tok
+            && history[pos + 2] == q2
+            && history[pos + 1] == q1
+            && history[pos] == q0
+        {
+            let start = pos + 4;
+            if start + min_drafts <= hlen {
+                let take = max_k.min(hlen - start);
+                let mut drafts = Vec::with_capacity(take);
+                for &t in &history[start..start + take] {
+                    drafts.push(t);
+                    if is_stop(t) {
+                        break;
+                    }
+                }
+                if drafts.len() >= min_drafts {
                     return drafts;
                 }
             }
@@ -1735,6 +1863,7 @@ fn enqueue_mtp_draft_m1(
     launch_argmax(hip, state.logits.ptr(), state.argmax_dev.ptr(), 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn forward_mtp_step(
     hip: &HipContext,
     model: &BonsaiModel,
@@ -1743,6 +1872,7 @@ pub fn forward_mtp_step(
     h_in_ptr: *mut c_void,
     pos_3d: &[[i32; 3]],
     compute_draft_token: bool,
+    use_gpu_topk: bool,
 ) -> Result<Option<u32>, String> {
     let mtp = model.mtp.as_ref().ok_or("MTP weights not loaded")?;
     let m = pos_3d.len();
@@ -1793,10 +1923,15 @@ pub fn forward_mtp_step(
                 hip.launch_graph(g)?;
                 state.mtp_kv_pos += 1;
 
-                let out_slice = state.host_argmax.as_mut_slice::<i32>(1);
-                hip.download_async(out_slice, &state.argmax_dev)?;
-                hip.sync()?;
-                return Ok(Some(state.host_argmax.as_slice::<i32>(1)[0] as u32));
+                if use_gpu_topk {
+                    topk32_logits_gpu(hip, state, 1)?;
+                    return Ok(None);
+                } else {
+                    let out_slice = state.host_argmax.as_mut_slice::<i32>(1);
+                    hip.download_async(out_slice, &state.argmax_dev)?;
+                    hip.sync()?;
+                    return Ok(Some(state.host_argmax.as_slice::<i32>(1)[0] as u32));
+                }
             }
         }
     }
@@ -2066,7 +2201,7 @@ pub fn forward_mtp_step(
         1,
     )?;
 
-    // 12. Shared LM Head (PQ2_0 output.weight) + GPU Argmax
+    // 12. Shared LM Head (PQ2_0 output.weight) + GPU Argmax or Top-32
     launch_pq2_matmul(
         hip,
         &model.output,
@@ -2075,6 +2210,11 @@ pub fn forward_mtp_step(
         state.logits.ptr(),
         1,
     )?;
-    let ids = argmax_logits_gpu(hip, state, 1)?;
-    Ok(Some(ids[0]))
+    if use_gpu_topk {
+        topk32_logits_gpu(hip, state, 1)?;
+        Ok(None)
+    } else {
+        let ids = argmax_logits_gpu(hip, state, 1)?;
+        Ok(Some(ids[0]))
+    }
 }

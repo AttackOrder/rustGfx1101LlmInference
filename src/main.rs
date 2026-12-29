@@ -10,9 +10,10 @@ mod vision;
 use crate::gguf::GgufFile;
 use crate::hip::{HipContext, arg_ptr};
 use crate::model::{
-    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, argmax_logits_gpu, decode_step_m1,
-    draft_prompt_lookup, forward_mtp_step, forward_trunk_from_x, launch_embed_tokens,
-    launch_pq2_matmul, register_all_kernels, verify_batch_mtp,
+    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, TOPK_GPU, argmax_logits_gpu,
+    decode_step_m1, draft_prompt_lookup, draft_prompt_lookup_strong, forward_mtp_step,
+    forward_trunk_from_x, launch_embed_tokens, launch_pq2_matmul, launch_topk32,
+    register_all_kernels, topk32_logits_gpu, verify_batch_mtp,
 };
 use crate::repack::pack_pq2_word;
 use crate::sampler::{Sampler, SamplerConfig};
@@ -426,6 +427,69 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
         .fold(0.0f32, f32::max);
     println!("  bf16_gemm_wmma(64x64, K=80) max_abs_err = {err_bf16:.2e}");
     assert!(err_bf16 < 1e-4, "bf16_gemm_wmma failed: err={err_bf16}");
+
+    // Test topk32_vocab_f32 across 3 rows:
+    //   Row 0: normal pseudo-random logits (fast register path)
+    //   Row 1: 40 large values clustered on thread 0 (triggers LDS fallback v3 > lb)
+    //   Row 2: 1200 large values clustered on thread 7 (triggers adversarial >1024 fallback)
+    {
+        let m_tk = 3usize;
+        let mut h_logits = vec![0.0f32; m_tk * N_VOCAB];
+        for r in 0..m_tk {
+            for i in 0..N_VOCAB {
+                h_logits[r * N_VOCAB + i] = ((next_u32() % 200_000) as f32 - 100_000.0) * 1e-4;
+            }
+        }
+        for k in 0..40usize {
+            h_logits[1 * N_VOCAB + k * 512] = 50.0 + (k as f32) * 0.25;
+        }
+        for k in 0..1200usize {
+            let idx = 7 + k * 512;
+            if idx < N_VOCAB {
+                h_logits[2 * N_VOCAB + idx] = 20.0 + (k as f32) * 0.05;
+            }
+        }
+        let logits_dev = hip.alloc(h_logits.len() * 4)?;
+        let out_v_dev = hip.alloc(m_tk * TOPK_GPU * 4)?;
+        let out_i_dev = hip.alloc(m_tk * TOPK_GPU * 4)?;
+        hip.upload(&logits_dev, &h_logits)?;
+        launch_topk32(hip, logits_dev.ptr(), out_v_dev.ptr(), out_i_dev.ptr(), m_tk)?;
+        let mut gpu_v = vec![0.0f32; m_tk * TOPK_GPU];
+        let mut gpu_i = vec![0i32; m_tk * TOPK_GPU];
+        hip.download(&mut gpu_v, &out_v_dev)?;
+        hip.download(&mut gpu_i, &out_i_dev)?;
+
+        let test_sampler = Sampler::new(SamplerConfig::default());
+        for r in 0..m_tk {
+            let row = &h_logits[r * N_VOCAB..(r + 1) * N_VOCAB];
+            let mut pairs: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+            pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let gv = &gpu_v[r * TOPK_GPU..(r + 1) * TOPK_GPU];
+            let gi = &gpu_i[r * TOPK_GPU..(r + 1) * TOPK_GPU];
+            for k in 0..TOPK_GPU {
+                assert_eq!(
+                    gi[k] as usize, pairs[k].0,
+                    "topk32 row {r} rank {k} id mismatch: gpu={} ref={}",
+                    gi[k], pairs[k].0
+                );
+                assert_eq!(
+                    gv[k].to_bits(),
+                    pairs[k].1.to_bits(),
+                    "topk32 row {r} rank {k} val mismatch: gpu={} ref={}",
+                    gv[k],
+                    pairs[k].1
+                );
+            }
+            let p_cpu = test_sampler.filtered_probs(row);
+            let p_gpu = test_sampler.filtered_probs_from_topk(gv, gi);
+            assert_eq!(p_cpu.len(), p_gpu.len(), "topk32 filtered_probs len mismatch on row {r}");
+            for (a, b) in p_cpu.iter().zip(p_gpu.iter()) {
+                assert_eq!(a.0, b.0, "topk32 filtered_probs id mismatch on row {r}");
+                assert!((a.1 - b.1).abs() < 1e-6, "topk32 filtered_probs prob mismatch on row {r}");
+            }
+        }
+        println!("  topk32_vocab_f32(3 rows: fast + LDS fallback + >1024 fallback) = EXACT BIT MATCH");
+    }
 
     println!("[self-test] ALL gfx1101 KERNEL CHECKS PASSED!");
     Ok(())
@@ -1005,6 +1069,7 @@ fn main() -> Result<(), String> {
                     h_ptr,
                     &prefill_positions[start + 1..catchup_end + 1],
                     false, // KV-only catch-up!
+                    false,
                 )?;
             }
         }
@@ -1013,8 +1078,13 @@ fn main() -> Result<(), String> {
     }
 
     // Sample first generated token
-    let mut next_tok = if args.temperature <= 1e-6 {
+    let use_gpu_topk = sampler.supports_gpu_topk();
+    let mut next_tok = if greedy {
         argmax_logits_gpu(&hip, &mut state, 1)?[0]
+    } else if use_gpu_topk {
+        topk32_logits_gpu(&hip, &mut state, 1)?;
+        let (vals, ids) = state.topk_row(0);
+        sampler.sample_from_topk(vals, ids)
     } else {
         hip.download(&mut state.host_logits, &state.logits)?;
         sampler.sample(&state.host_logits)
@@ -1060,30 +1130,45 @@ fn main() -> Result<(), String> {
     let mut mtp_drafted: usize = 0;
     let mut mtp_accepted: usize = 0;
     let mut mtp_verify_calls: usize = 0;
+    let mut mtp_lookup_rounds: usize = 0;
 
     // Pending MTP catch-up tokens + anchor:
     // Qwen3.5 MTP pairs (h_p, x_{p+1}) at MTP RoPE position p+1!
     // Initially: pending_mtp_toks = [next_tok], pending_mtp_pos = [cur_mrope_pos], mtp_h_saved[0] = h_{L-1}
     let mut pending_mtp_toks: Vec<u32> = vec![next_tok];
     let mut pending_mtp_pos: Vec<[i32; 3]> = vec![[cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]];
-    let mut lookup_hist: Vec<u32> = if active_lookup > 0 {
+    let mut lookup_hist: Vec<u32> = if active_lookup > 0 || active_mtp > 0 {
         prompt_tokens.clone()
     } else {
         Vec::new()
     };
+    let mut lookup_cooldown: usize = 0;
 
     while generated_tokens < args.max_tokens
-        && state.kv_pos + active_mtp.max(active_lookup) + 1 < args.ctx_len
+        && state.kv_pos
+            + (if active_mtp > 0 { MAX_MTP_DRAFT } else { active_lookup })
+            + 1
+            < args.ctx_len
     {
         if active_mtp == 0 && active_lookup == 0 {
-            let greedy = args.temperature <= 1e-6;
             let pos = [cur_mrope_pos, cur_mrope_pos, cur_mrope_pos];
-            let maybe_id =
-                decode_step_m1(&hip, &model, &mut state, next_tok, pos, greedy, args.use_graph)?;
+            let maybe_id = decode_step_m1(
+                &hip,
+                &model,
+                &mut state,
+                next_tok,
+                pos,
+                greedy,
+                use_gpu_topk,
+                args.use_graph,
+            )?;
             cur_mrope_pos += 1;
 
             next_tok = if let Some(id) = maybe_id {
                 id
+            } else if use_gpu_topk {
+                let (vals, ids) = state.topk_row(0);
+                sampler.sample_from_topk(vals, ids)
             } else {
                 hip.download(&mut state.host_logits, &state.logits)?;
                 sampler.sample(&state.host_logits)
@@ -1105,12 +1190,16 @@ fn main() -> Result<(), String> {
                     next_tok,
                     pos,
                     greedy,
+                    use_gpu_topk,
                     args.use_graph,
                 )?;
                 lookup_hist.push(next_tok);
                 cur_mrope_pos += 1;
                 next_tok = if let Some(id) = maybe_id {
                     id
+                } else if use_gpu_topk {
+                    let (vals, ids) = state.topk_row(0);
+                    sampler.sample_from_topk(vals, ids)
                 } else {
                     hip.download(&mut state.host_logits, &state.logits)?;
                     sampler.sample(&state.host_logits)
@@ -1141,6 +1230,8 @@ fn main() -> Result<(), String> {
                     &mut state,
                     &verify_toks,
                     &verify_pos,
+                    greedy,
+                    use_gpu_topk,
                     args.use_graph,
                 )?;
 
@@ -1154,6 +1245,25 @@ fn main() -> Result<(), String> {
                         }
                     }
                     target_ids[n_acc]
+                } else if use_gpu_topk {
+                    let mut rej_tok: Option<u32> = None;
+                    for j in 0..k_draft {
+                        let (vals, ids) = state.topk_row(j);
+                        if let Some(repl) = sampler.verify_draft_stochastic_from_topk(
+                            vals, ids, drafts[j], None,
+                        ) {
+                            rej_tok = Some(repl);
+                            break;
+                        }
+                        n_acc += 1;
+                    }
+                    match rej_tok {
+                        Some(t) => t,
+                        None => {
+                            let (vals, ids) = state.topk_row(k_draft);
+                            sampler.sample_from_topk(vals, ids)
+                        }
+                    }
                 } else {
                     hip.download(
                         &mut state.host_logits_batch[..m_verify * N_VOCAB],
@@ -1209,66 +1319,105 @@ fn main() -> Result<(), String> {
                 next_tok = bonus_tok;
             }
         } else {
-            // Step A: MTP drafting!
+            // Step A: Hybrid Prompt-Lookup + MTP drafting!
             let mtp_kv_base = state.mtp_kv_pos;
             let n_lead = pending_mtp_toks.len();
-            let mut drafts: Vec<u32> = Vec::with_capacity(active_mtp);
-            let mut draft_probs: Vec<Vec<(u32, f32)>> = if greedy {
+            let avail_k = MAX_MTP_DRAFT.min(args.ctx_len.saturating_sub(state.kv_pos + 2));
+            let hybrid_drafts = if lookup_cooldown == 0 && avail_k >= 2 {
+                draft_prompt_lookup_strong(&lookup_hist, next_tok, avail_k, 2, |t| {
+                    tok.is_stop_token(t)
+                })
+            } else {
                 Vec::new()
-            } else {
-                Vec::with_capacity(active_mtp)
             };
+            if lookup_cooldown > 0 {
+                lookup_cooldown -= 1;
+            }
+            let used_lookup = !hybrid_drafts.is_empty();
 
-            let h_saved_ptr = state.mtp_h_saved.ptr();
-            let d0_argmax = forward_mtp_step(
-                &hip,
-                &model,
-                &mut state,
-                Some(&pending_mtp_toks),
-                h_saved_ptr,
-                &pending_mtp_pos,
-                true,
-            )?
-            .unwrap();
-            let d0 = if greedy {
-                d0_argmax
-            } else {
-                hip.download(&mut state.host_logits, &state.logits)?;
-                let (d, qp) = sampler.sample_with_probs(&state.host_logits);
-                draft_probs.push(qp);
-                d
-            };
-            drafts.push(d0);
+            let mut drafts: Vec<u32>;
+            let mut draft_probs: Vec<Vec<(u32, f32)>> = Vec::new();
 
-            // Chain remaining draft steps 1 .. active_mtp-1
-            let mut last_draft = d0;
-            let mut chain_pos = pending_mtp_pos.last().unwrap()[0] + 1;
-            for _s in 1..active_mtp {
-                if tok.is_stop_token(last_draft) {
-                    break;
-                }
-                let h_out_ptr = state.mtp_h_out.ptr();
-                let dn_argmax = forward_mtp_step(
+            if used_lookup {
+                let h_saved_ptr = state.mtp_h_saved.ptr();
+                forward_mtp_step(
                     &hip,
                     &model,
                     &mut state,
-                    Some(&[last_draft]),
-                    h_out_ptr,
-                    &[[chain_pos, chain_pos, chain_pos]],
+                    Some(&pending_mtp_toks),
+                    h_saved_ptr,
+                    &pending_mtp_pos,
+                    false,
+                    false,
+                )?;
+                drafts = hybrid_drafts;
+                mtp_lookup_rounds += 1;
+            } else {
+                drafts = Vec::with_capacity(active_mtp);
+                if !greedy {
+                    draft_probs.reserve(active_mtp);
+                }
+                let h_saved_ptr = state.mtp_h_saved.ptr();
+                let d0_opt = forward_mtp_step(
+                    &hip,
+                    &model,
+                    &mut state,
+                    Some(&pending_mtp_toks),
+                    h_saved_ptr,
+                    &pending_mtp_pos,
                     true,
-                )?
-                .unwrap();
-                let d_next = if greedy {
-                    dn_argmax
+                    use_gpu_topk,
+                )?;
+                let d0 = if greedy {
+                    d0_opt.unwrap()
+                } else if use_gpu_topk {
+                    let (vals, ids) = state.topk_row(0);
+                    let (d, qp) = sampler.sample_with_probs_from_topk(vals, ids);
+                    draft_probs.push(qp);
+                    d
                 } else {
                     hip.download(&mut state.host_logits, &state.logits)?;
                     let (d, qp) = sampler.sample_with_probs(&state.host_logits);
                     draft_probs.push(qp);
                     d
                 };
-                drafts.push(d_next);
-                last_draft = d_next;
-                chain_pos += 1;
+                drafts.push(d0);
+
+                // Chain remaining draft steps 1 .. active_mtp-1
+                let mut last_draft = d0;
+                let mut chain_pos = pending_mtp_pos.last().unwrap()[0] + 1;
+                for _s in 1..active_mtp {
+                    if tok.is_stop_token(last_draft) {
+                        break;
+                    }
+                    let h_out_ptr = state.mtp_h_out.ptr();
+                    let dn_opt = forward_mtp_step(
+                        &hip,
+                        &model,
+                        &mut state,
+                        Some(&[last_draft]),
+                        h_out_ptr,
+                        &[[chain_pos, chain_pos, chain_pos]],
+                        true,
+                        use_gpu_topk,
+                    )?;
+                    let d_next = if greedy {
+                        dn_opt.unwrap()
+                    } else if use_gpu_topk {
+                        let (vals, ids) = state.topk_row(0);
+                        let (d, qp) = sampler.sample_with_probs_from_topk(vals, ids);
+                        draft_probs.push(qp);
+                        d
+                    } else {
+                        hip.download(&mut state.host_logits, &state.logits)?;
+                        let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                        draft_probs.push(qp);
+                        d
+                    };
+                    drafts.push(d_next);
+                    last_draft = d_next;
+                    chain_pos += 1;
+                }
             }
 
             let k_draft = drafts.len();
@@ -1294,6 +1443,8 @@ fn main() -> Result<(), String> {
                 &mut state,
                 &verify_toks,
                 &verify_pos,
+                greedy,
+                use_gpu_topk,
                 args.use_graph,
             )?;
 
@@ -1308,6 +1459,33 @@ fn main() -> Result<(), String> {
                     }
                 }
                 target_ids[n_acc]
+            } else if use_gpu_topk {
+                let mut rej_tok: Option<u32> = None;
+                for j in 0..k_draft {
+                    let (vals, ids) = state.topk_row(j);
+                    let dp = if used_lookup {
+                        None
+                    } else {
+                        Some(draft_probs[j].as_slice())
+                    };
+                    if let Some(repl) = sampler.verify_draft_stochastic_from_topk(
+                        vals,
+                        ids,
+                        drafts[j],
+                        dp,
+                    ) {
+                        rej_tok = Some(repl);
+                        break;
+                    }
+                    n_acc += 1;
+                }
+                match rej_tok {
+                    Some(t) => t,
+                    None => {
+                        let (vals, ids) = state.topk_row(k_draft);
+                        sampler.sample_from_topk(vals, ids)
+                    }
+                }
             } else {
                 hip.download(
                     &mut state.host_logits_batch[..m_verify * N_VOCAB],
@@ -1316,11 +1494,12 @@ fn main() -> Result<(), String> {
                 let mut rej_tok: Option<u32> = None;
                 for j in 0..k_draft {
                     let row = &state.host_logits_batch[j * N_VOCAB..(j + 1) * N_VOCAB];
-                    if let Some(repl) = sampler.verify_draft_stochastic(
-                        row,
-                        drafts[j],
-                        Some(&draft_probs[j]),
-                    ) {
+                    let dp = if used_lookup {
+                        None
+                    } else {
+                        Some(draft_probs[j].as_slice())
+                    };
+                    if let Some(repl) = sampler.verify_draft_stochastic(row, drafts[j], dp) {
                         rej_tok = Some(repl);
                         break;
                     }
@@ -1334,6 +1513,9 @@ fn main() -> Result<(), String> {
                 }
             };
             mtp_accepted += n_acc;
+            if used_lookup && n_acc == 0 {
+                lookup_cooldown = 2;
+            }
 
             // Rollback trunk KV & GDN state if not all drafts accepted
             if n_acc < k_draft {
@@ -1342,6 +1524,11 @@ fn main() -> Result<(), String> {
             }
 
             state.mtp_kv_pos = mtp_kv_base + n_lead;
+
+            lookup_hist.push(next_tok);
+            for j in 0..n_acc {
+                lookup_hist.push(drafts[j]);
+            }
 
             // Prepare next iteration's MTP lead batch:
             //   (d_0, h_0) at pos cur_mrope_pos+1, ..., (d_{n_acc-1}, h_{n_acc-1}) at cur_mrope_pos+n_acc,
@@ -1405,14 +1592,20 @@ fn main() -> Result<(), String> {
         if args.use_graph { " [HIP Graph]" } else { "" }
     );
     if (active_mtp > 0 || active_lookup > 0) && mtp_drafted > 0 {
+        let lk_note = if mtp_lookup_rounds > 0 {
+            format!(", lookup_rounds={}/{}", mtp_lookup_rounds, mtp_verify_calls)
+        } else {
+            String::new()
+        };
         eprintln!(
-            "[{}] draft_k={}, accepted={}/{} ({:.1}%), avg_tokens/verify={:.2}",
+            "[{}] draft_k={}, accepted={}/{} ({:.1}%), avg_tokens/verify={:.2}{}",
             if active_mtp > 0 { "mtp" } else { "lookup" },
             if active_mtp > 0 { active_mtp } else { active_lookup },
             mtp_accepted,
             mtp_drafted,
             100.0 * mtp_accepted as f64 / mtp_drafted as f64,
-            (mtp_verify_calls + mtp_accepted) as f64 / mtp_verify_calls.max(1) as f64
+            (mtp_verify_calls + mtp_accepted) as f64 / mtp_verify_calls.max(1) as f64,
+            lk_note
         );
     }
     if args.bench {
