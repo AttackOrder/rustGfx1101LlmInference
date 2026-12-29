@@ -10,7 +10,7 @@
 
 use crate::hip::HipContext;
 use crate::model::{
-    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, argmax_logits_gpu, decode_step_m1,
+    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, argmax_logits_gpu, decode_step_m1,
     draft_prompt_lookup, forward_mtp_step, forward_trunk_from_x, launch_embed_tokens,
     verify_batch_mtp,
 };
@@ -1132,6 +1132,11 @@ struct GenStats {
     finish_reason: &'static str,
     prefill_ms: f64,
     decode_ms: f64,
+    spec_tag: &'static str,
+    spec_k: usize,
+    spec_drafted: usize,
+    spec_accepted: usize,
+    spec_verify_calls: usize,
 }
 
 fn load_image_from_url(
@@ -1224,9 +1229,9 @@ where
         ));
     }
 
+    let greedy = params.temperature <= 1e-6;
     let active_mtp = if model.mtp.is_some()
         && cfg.mtp_draft > 0
-        && params.temperature <= 1e-6
         && !state.gdn_snap_conv.is_empty()
     {
         cfg.mtp_draft
@@ -1235,13 +1240,15 @@ where
     };
     let active_lookup = if active_mtp == 0
         && cfg.lookup_draft > 0
-        && params.temperature <= 1e-6
         && !state.gdn_snap_conv.is_empty()
     {
         cfg.lookup_draft
     } else {
         0
     };
+    let mut spec_drafted: usize = 0;
+    let mut spec_accepted: usize = 0;
+    let mut spec_verify_calls: usize = 0;
 
     // Check if we can reuse the in-place KV + GDN + MTP prefix cache (text-only continuation)
     let can_reuse = encoded_img.is_none()
@@ -1512,31 +1519,39 @@ where
                 });
                 if drafts.is_empty() {
                     let pos = [cur_mrope_pos, cur_mrope_pos, cur_mrope_pos];
-                    let id = decode_step_m1(
+                    let maybe_id = decode_step_m1(
                         hip,
                         model,
                         state,
                         next_tok,
                         pos,
-                        true,
+                        greedy,
                         cfg.use_graph,
                     )
-                    .map_err(|e| (500, e))?
-                    .unwrap();
+                    .map_err(|e| (500, e))?;
                     if encoded_img.is_none() {
                         cache.tokens.push(next_tok);
                     }
                     lookup_hist.push(next_tok);
                     cur_mrope_pos += 1;
-                    next_tok = id;
+                    next_tok = if let Some(id) = maybe_id {
+                        id
+                    } else {
+                        hip.download(&mut state.host_logits, &state.logits)
+                            .map_err(|e| (500, e))?;
+                        sampler.sample(&state.host_logits)
+                    };
                     if !emit_tid(next_tok, &mut generated_tokens) {
                         finish_reason = "stop";
                         break;
                     }
                 } else {
                     let k_draft = drafts.len();
-                    let mut verify_toks = Vec::with_capacity(1 + k_draft);
-                    let mut verify_pos = Vec::with_capacity(1 + k_draft);
+                    let m_verify = 1 + k_draft;
+                    spec_drafted += k_draft;
+                    spec_verify_calls += 1;
+                    let mut verify_toks = Vec::with_capacity(m_verify);
+                    let mut verify_pos = Vec::with_capacity(m_verify);
                     verify_toks.push(next_tok);
                     verify_pos.push([cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]);
                     for (j, &dt) in drafts.iter().enumerate() {
@@ -1557,13 +1572,38 @@ where
                     .map_err(|e| (500, e))?;
 
                     let mut n_acc = 0usize;
-                    for j in 0..k_draft {
-                        if target_ids[j] == drafts[j] {
-                            n_acc += 1;
-                        } else {
-                            break;
+                    let bonus_tok = if greedy {
+                        for j in 0..k_draft {
+                            if target_ids[j] == drafts[j] {
+                                n_acc += 1;
+                            } else {
+                                break;
+                            }
                         }
-                    }
+                        target_ids[n_acc]
+                    } else {
+                        hip.download(
+                            &mut state.host_logits_batch[..m_verify * N_VOCAB],
+                            &state.logits,
+                        )
+                        .map_err(|e| (500, e))?;
+                        let mut rej_tok: Option<u32> = None;
+                        for j in 0..k_draft {
+                            let row = &state.host_logits_batch[j * N_VOCAB..(j + 1) * N_VOCAB];
+                            if let Some(repl) = sampler.verify_draft_stochastic(row, drafts[j], None) {
+                                rej_tok = Some(repl);
+                                break;
+                            }
+                            n_acc += 1;
+                        }
+                        match rej_tok {
+                            Some(t) => t,
+                            None => sampler.sample(
+                                &state.host_logits_batch[k_draft * N_VOCAB..(k_draft + 1) * N_VOCAB],
+                            ),
+                        }
+                    };
+                    spec_accepted += n_acc;
 
                     if n_acc < k_draft {
                         state.kv_pos = kv_before + 1 + n_acc;
@@ -1583,7 +1623,6 @@ where
                         lookup_hist.push(drafts[j]);
                     }
 
-                    let bonus_tok = target_ids[n_acc];
                     let mut stopped = false;
                     for j in 0..n_acc {
                         if generated_tokens >= params.max_tokens {
@@ -1618,9 +1657,14 @@ where
                 let mtp_kv_base = state.mtp_kv_pos;
                 let n_lead = pending_mtp_toks.len();
                 let mut drafts: Vec<u32> = Vec::with_capacity(active_mtp);
+                let mut draft_probs: Vec<Vec<(u32, f32)>> = if greedy {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(active_mtp)
+                };
 
                 let h_saved_ptr = state.mtp_h_saved.ptr();
-                let d0 = forward_mtp_step(
+                let d0_argmax = forward_mtp_step(
                     hip,
                     model,
                     state,
@@ -1631,6 +1675,15 @@ where
                 )
                 .map_err(|e| (500, e))?
                 .unwrap();
+                let d0 = if greedy {
+                    d0_argmax
+                } else {
+                    hip.download(&mut state.host_logits, &state.logits)
+                        .map_err(|e| (500, e))?;
+                    let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                    draft_probs.push(qp);
+                    d
+                };
                 drafts.push(d0);
 
                 let mut last_draft = d0;
@@ -1640,7 +1693,7 @@ where
                         break;
                     }
                     let h_out_ptr = state.mtp_h_out.ptr();
-                    let d_next = forward_mtp_step(
+                    let dn_argmax = forward_mtp_step(
                         hip,
                         model,
                         state,
@@ -1651,14 +1704,26 @@ where
                     )
                     .map_err(|e| (500, e))?
                     .unwrap();
+                    let d_next = if greedy {
+                        dn_argmax
+                    } else {
+                        hip.download(&mut state.host_logits, &state.logits)
+                            .map_err(|e| (500, e))?;
+                        let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                        draft_probs.push(qp);
+                        d
+                    };
                     drafts.push(d_next);
                     last_draft = d_next;
                     chain_pos += 1;
                 }
 
                 let k_draft = drafts.len();
-                let mut verify_toks = Vec::with_capacity(1 + k_draft);
-                let mut verify_pos = Vec::with_capacity(1 + k_draft);
+                let m_verify = 1 + k_draft;
+                spec_drafted += k_draft;
+                spec_verify_calls += 1;
+                let mut verify_toks = Vec::with_capacity(m_verify);
+                let mut verify_pos = Vec::with_capacity(m_verify);
                 verify_toks.push(next_tok);
                 verify_pos.push([cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]);
                 for (j, &dt) in drafts.iter().enumerate() {
@@ -1679,13 +1744,42 @@ where
                 .map_err(|e| (500, e))?;
 
                 let mut n_acc = 0usize;
-                for j in 0..k_draft {
-                    if target_ids[j] == drafts[j] {
-                        n_acc += 1;
-                    } else {
-                        break;
+                let bonus_tok = if greedy {
+                    for j in 0..k_draft {
+                        if target_ids[j] == drafts[j] {
+                            n_acc += 1;
+                        } else {
+                            break;
+                        }
                     }
-                }
+                    target_ids[n_acc]
+                } else {
+                    hip.download(
+                        &mut state.host_logits_batch[..m_verify * N_VOCAB],
+                        &state.logits,
+                    )
+                    .map_err(|e| (500, e))?;
+                    let mut rej_tok: Option<u32> = None;
+                    for j in 0..k_draft {
+                        let row = &state.host_logits_batch[j * N_VOCAB..(j + 1) * N_VOCAB];
+                        if let Some(repl) = sampler.verify_draft_stochastic(
+                            row,
+                            drafts[j],
+                            Some(&draft_probs[j]),
+                        ) {
+                            rej_tok = Some(repl);
+                            break;
+                        }
+                        n_acc += 1;
+                    }
+                    match rej_tok {
+                        Some(t) => t,
+                        None => sampler.sample(
+                            &state.host_logits_batch[k_draft * N_VOCAB..(k_draft + 1) * N_VOCAB],
+                        ),
+                    }
+                };
+                spec_accepted += n_acc;
 
                 if n_acc < k_draft {
                     state.kv_pos = kv_before + 1 + n_acc;
@@ -1704,7 +1798,6 @@ where
                     cache.mtp_h_saved = n_acc + 1;
                 }
 
-                let bonus_tok = target_ids[n_acc];
                 pending_mtp_toks.clear();
                 pending_mtp_pos.clear();
                 for j in 0..n_acc {
@@ -1785,6 +1878,17 @@ where
         finish_reason,
         prefill_ms,
         decode_ms,
+        spec_tag: if active_mtp > 0 {
+            "mtp"
+        } else if active_lookup > 0 {
+            "lookup"
+        } else {
+            ""
+        },
+        spec_k: if active_mtp > 0 { active_mtp } else { active_lookup },
+        spec_drafted,
+        spec_accepted,
+        spec_verify_calls,
     })
 }
 
@@ -2428,6 +2532,21 @@ fn log_request(
     } else {
         0.0
     };
+    let spec_info = if !stats.spec_tag.is_empty() {
+        if stats.spec_drafted > 0 && stats.spec_verify_calls > 0 {
+            let acc_pct = 100.0 * (stats.spec_accepted as f64) / (stats.spec_drafted as f64);
+            let tv = (stats.spec_accepted + stats.spec_verify_calls) as f64
+                / (stats.spec_verify_calls as f64);
+            format!(
+                " | {}={} (acc={:.0}%, {:.2}t/v)",
+                stats.spec_tag, stats.spec_k, acc_pct, tv
+            )
+        } else {
+            format!(" | {}={}", stats.spec_tag, stats.spec_k)
+        }
+    } else {
+        String::new()
+    };
     let tools_info = if n_tools > 0 {
         format!(" | tools={n_tools}")
     } else {
@@ -2443,7 +2562,7 @@ fn log_request(
         String::new()
     };
     eprintln!(
-        "[server/{kind}{}] prompt={} (cached={}, new={} in {:.1}ms / {:.1} tok/s) | gen={} in {:.2}s ({:.2} tok/s){} | finish={}{}",
+        "[server/{kind}{}] prompt={} (cached={}, new={} in {:.1}ms / {:.1} tok/s) | gen={} in {:.2}s ({:.2} tok/s){}{} | finish={}{}",
         if stream { ":sse" } else { "" },
         stats.prompt_tokens,
         stats.cached_tokens,
@@ -2453,6 +2572,7 @@ fn log_request(
         stats.completion_tokens,
         stats.decode_ms / 1000.0,
         tg_tps,
+        spec_info,
         tools_info,
         finish_reason,
         tc_info

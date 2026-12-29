@@ -58,9 +58,11 @@ impl Sampler {
         best_i as u32
     }
 
-    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+    /// Compute normalized filtered probability distribution `(token_id, prob)` after
+    /// `top_k`, `temperature`, `min_p`, and `top_p`. Probabilities sum to 1.0.
+    pub fn filtered_probs(&self, logits: &[f32]) -> Vec<(u32, f32)> {
         if self.cfg.temperature <= 1e-6 {
-            return Self::argmax(logits);
+            return vec![(Self::argmax(logits), 1.0f32)];
         }
 
         let top_k = if self.cfg.top_k == 0 || self.cfg.top_k > logits.len() {
@@ -99,8 +101,10 @@ impl Sampler {
             probs.push((id, p));
             sum += p;
         }
-        for (_, p) in &mut probs {
-            *p /= sum;
+        if sum > 0.0 {
+            for (_, p) in &mut probs {
+                *p /= sum;
+            }
         }
 
         // min-p filter
@@ -124,13 +128,108 @@ impl Sampler {
         }
 
         let norm: f32 = probs.iter().map(|x| x.1).sum();
-        let mut r = self.next_f32() * norm;
-        for &(id, p) in &probs {
+        if norm > 0.0 {
+            for (_, p) in &mut probs {
+                *p /= norm;
+            }
+        }
+        probs
+    }
+
+    pub fn sample_from_probs(&mut self, probs: &[(u32, f32)]) -> u32 {
+        let mut r = self.next_f32();
+        for &(id, p) in probs {
             r -= p;
             if r <= 0.0 {
                 return id;
             }
         }
         probs[0].0
+    }
+
+    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        if self.cfg.temperature <= 1e-6 {
+            return Self::argmax(logits);
+        }
+        let probs = self.filtered_probs(logits);
+        self.sample_from_probs(&probs)
+    }
+
+    /// Sample a draft token `d ~ q` and return `(d, q)` for exact speculative verification.
+    pub fn sample_with_probs(&mut self, logits: &[f32]) -> (u32, Vec<(u32, f32)>) {
+        let probs = self.filtered_probs(logits);
+        let tok = self.sample_from_probs(&probs);
+        (tok, probs)
+    }
+
+    /// Lossless speculative rejection sampling (Leviathan et al. 2023):
+    ///   - `draft_probs = Some(q)`: stochastic draft `d ~ q`, accepts with `min(1, p(d)/q(d))`,
+    ///     else samples from normalized `max(0, p(x) - q(x))`.
+    ///   - `draft_probs = None`: deterministic draft `q(x) = 1[x == d]` (e.g. prompt-lookup),
+    ///     accepts with `p(d)`, else samples from normalized `p(x)` for `x != d`.
+    /// Returns `None` if `draft_tok` is accepted, or `Some(replacement_tok)` if rejected.
+    pub fn verify_draft_stochastic(
+        &mut self,
+        target_logits: &[f32],
+        draft_tok: u32,
+        draft_probs: Option<&[(u32, f32)]>,
+    ) -> Option<u32> {
+        let p = self.filtered_probs(target_logits);
+        let p_d = p
+            .iter()
+            .find(|&&(id, _)| id == draft_tok)
+            .map(|&(_, prob)| prob)
+            .unwrap_or(0.0);
+        let q_d = match draft_probs {
+            Some(q) => q
+                .iter()
+                .find(|&&(id, _)| id == draft_tok)
+                .map(|&(_, prob)| prob)
+                .unwrap_or(1e-12),
+            None => 1.0,
+        };
+
+        let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { 1.0 };
+        if self.next_f32() < accept_prob {
+            return None;
+        }
+
+        // Sample replacement from exact residual distribution norm(max(0, p(x) - q(x)))
+        let mut res: Vec<(u32, f32)> = Vec::with_capacity(p.len());
+        let mut res_sum = 0.0f32;
+        for &(id, pi) in &p {
+            let qi = match draft_probs {
+                Some(q) => q
+                    .iter()
+                    .find(|&&(qid, _)| qid == id)
+                    .map(|&(_, qp)| qp)
+                    .unwrap_or(0.0),
+                None => {
+                    if id == draft_tok {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            let diff = (pi - qi).max(0.0);
+            if diff > 0.0 {
+                res.push((id, diff));
+                res_sum += diff;
+            }
+        }
+
+        if res_sum > 0.0 {
+            let mut r = self.next_f32() * res_sum;
+            for &(id, w) in &res {
+                r -= w;
+                if r <= 0.0 {
+                    return Some(id);
+                }
+            }
+            Some(res[0].0)
+        } else {
+            Some(self.sample_from_probs(&p))
+        }
     }
 }

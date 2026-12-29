@@ -10,7 +10,7 @@ mod vision;
 use crate::gguf::GgufFile;
 use crate::hip::{HipContext, arg_ptr};
 use crate::model::{
-    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, argmax_logits_gpu, decode_step_m1,
+    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, argmax_logits_gpu, decode_step_m1,
     draft_prompt_lookup, forward_mtp_step, forward_trunk_from_x, launch_embed_tokens,
     launch_pq2_matmul, register_all_kernels, verify_batch_mtp,
 };
@@ -872,16 +872,17 @@ fn main() -> Result<(), String> {
 
     let n_prefill = prefill_tokens.len();
     let max_batch = 480usize.min(n_prefill.max(MAX_MTP_DRAFT + 1));
-    let active_mtp = if model.mtp.is_some() && args.mtp_draft > 0 && args.temperature <= 1e-6 {
+    let active_mtp = if model.mtp.is_some() && args.mtp_draft > 0 {
         args.mtp_draft
     } else {
         0
     };
-    let active_lookup = if active_mtp == 0 && args.lookup_draft > 0 && args.temperature <= 1e-6 {
+    let active_lookup = if active_mtp == 0 && args.lookup_draft > 0 {
         args.lookup_draft
     } else {
         0
     };
+    let greedy = args.temperature <= 1e-6;
     let mut state = BonsaiState::new(
         &hip,
         args.ctx_len,
@@ -1097,22 +1098,34 @@ fn main() -> Result<(), String> {
             });
             if drafts.is_empty() {
                 let pos = [cur_mrope_pos, cur_mrope_pos, cur_mrope_pos];
-                let id =
-                    decode_step_m1(&hip, &model, &mut state, next_tok, pos, true, args.use_graph)?
-                        .unwrap();
+                let maybe_id = decode_step_m1(
+                    &hip,
+                    &model,
+                    &mut state,
+                    next_tok,
+                    pos,
+                    greedy,
+                    args.use_graph,
+                )?;
                 lookup_hist.push(next_tok);
                 cur_mrope_pos += 1;
-                next_tok = id;
+                next_tok = if let Some(id) = maybe_id {
+                    id
+                } else {
+                    hip.download(&mut state.host_logits, &state.logits)?;
+                    sampler.sample(&state.host_logits)
+                };
                 if !emit_token(next_tok, &mut generated_tokens) {
                     break;
                 }
             } else {
                 let k_draft = drafts.len();
+                let m_verify = 1 + k_draft;
                 mtp_drafted += k_draft;
                 mtp_verify_calls += 1;
 
-                let mut verify_toks = Vec::with_capacity(1 + k_draft);
-                let mut verify_pos = Vec::with_capacity(1 + k_draft);
+                let mut verify_toks = Vec::with_capacity(m_verify);
+                let mut verify_pos = Vec::with_capacity(m_verify);
                 verify_toks.push(next_tok);
                 verify_pos.push([cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]);
                 for (j, &dt) in drafts.iter().enumerate() {
@@ -1132,13 +1145,36 @@ fn main() -> Result<(), String> {
                 )?;
 
                 let mut n_acc = 0usize;
-                for j in 0..k_draft {
-                    if target_ids[j] == drafts[j] {
-                        n_acc += 1;
-                    } else {
-                        break;
+                let bonus_tok = if greedy {
+                    for j in 0..k_draft {
+                        if target_ids[j] == drafts[j] {
+                            n_acc += 1;
+                        } else {
+                            break;
+                        }
                     }
-                }
+                    target_ids[n_acc]
+                } else {
+                    hip.download(
+                        &mut state.host_logits_batch[..m_verify * N_VOCAB],
+                        &state.logits,
+                    )?;
+                    let mut rej_tok: Option<u32> = None;
+                    for j in 0..k_draft {
+                        let row = &state.host_logits_batch[j * N_VOCAB..(j + 1) * N_VOCAB];
+                        if let Some(repl) = sampler.verify_draft_stochastic(row, drafts[j], None) {
+                            rej_tok = Some(repl);
+                            break;
+                        }
+                        n_acc += 1;
+                    }
+                    match rej_tok {
+                        Some(t) => t,
+                        None => sampler.sample(
+                            &state.host_logits_batch[k_draft * N_VOCAB..(k_draft + 1) * N_VOCAB],
+                        ),
+                    }
+                };
                 mtp_accepted += n_acc;
 
                 if n_acc < k_draft {
@@ -1151,7 +1187,6 @@ fn main() -> Result<(), String> {
                     lookup_hist.push(drafts[j]);
                 }
 
-                let bonus_tok = target_ids[n_acc];
                 let mut stopped = false;
                 for j in 0..n_acc {
                     if generated_tokens >= args.max_tokens
@@ -1175,14 +1210,17 @@ fn main() -> Result<(), String> {
             }
         } else {
             // Step A: MTP drafting!
-            //   First call feeds all pending committed trunk rows (accepted drafts + anchor) in ONE batch
-            //   to keep MTP KV cache 100% synced with TRUE trunk hidden states, and produces draft d_0!
             let mtp_kv_base = state.mtp_kv_pos;
             let n_lead = pending_mtp_toks.len();
             let mut drafts: Vec<u32> = Vec::with_capacity(active_mtp);
+            let mut draft_probs: Vec<Vec<(u32, f32)>> = if greedy {
+                Vec::new()
+            } else {
+                Vec::with_capacity(active_mtp)
+            };
 
             let h_saved_ptr = state.mtp_h_saved.ptr();
-            let d0 = forward_mtp_step(
+            let d0_argmax = forward_mtp_step(
                 &hip,
                 &model,
                 &mut state,
@@ -1192,6 +1230,14 @@ fn main() -> Result<(), String> {
                 true,
             )?
             .unwrap();
+            let d0 = if greedy {
+                d0_argmax
+            } else {
+                hip.download(&mut state.host_logits, &state.logits)?;
+                let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                draft_probs.push(qp);
+                d
+            };
             drafts.push(d0);
 
             // Chain remaining draft steps 1 .. active_mtp-1
@@ -1202,7 +1248,7 @@ fn main() -> Result<(), String> {
                     break;
                 }
                 let h_out_ptr = state.mtp_h_out.ptr();
-                let d_next = forward_mtp_step(
+                let dn_argmax = forward_mtp_step(
                     &hip,
                     &model,
                     &mut state,
@@ -1212,18 +1258,27 @@ fn main() -> Result<(), String> {
                     true,
                 )?
                 .unwrap();
+                let d_next = if greedy {
+                    dn_argmax
+                } else {
+                    hip.download(&mut state.host_logits, &state.logits)?;
+                    let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                    draft_probs.push(qp);
+                    d
+                };
                 drafts.push(d_next);
                 last_draft = d_next;
                 chain_pos += 1;
             }
 
             let k_draft = drafts.len();
+            let m_verify = 1 + k_draft;
             mtp_drafted += k_draft;
             mtp_verify_calls += 1;
 
             // Step B: Verify [next_tok, d_0, ..., d_{k-1}] in ONE HIP-Graph trunk pass!
-            let mut verify_toks = Vec::with_capacity(1 + k_draft);
-            let mut verify_pos = Vec::with_capacity(1 + k_draft);
+            let mut verify_toks = Vec::with_capacity(m_verify);
+            let mut verify_pos = Vec::with_capacity(m_verify);
             verify_toks.push(next_tok);
             verify_pos.push([cur_mrope_pos, cur_mrope_pos, cur_mrope_pos]);
             for (j, &dt) in drafts.iter().enumerate() {
@@ -1242,15 +1297,42 @@ fn main() -> Result<(), String> {
                 args.use_graph,
             )?;
 
-            // Step C: Accept longest matching prefix + 1 bonus/correction token!
+            // Step C: Accept longest matching prefix (exact greedy OR lossless Leviathan rejection sampling)
             let mut n_acc = 0usize;
-            for j in 0..k_draft {
-                if target_ids[j] == drafts[j] {
-                    n_acc += 1;
-                } else {
-                    break;
+            let bonus_tok = if greedy {
+                for j in 0..k_draft {
+                    if target_ids[j] == drafts[j] {
+                        n_acc += 1;
+                    } else {
+                        break;
+                    }
                 }
-            }
+                target_ids[n_acc]
+            } else {
+                hip.download(
+                    &mut state.host_logits_batch[..m_verify * N_VOCAB],
+                    &state.logits,
+                )?;
+                let mut rej_tok: Option<u32> = None;
+                for j in 0..k_draft {
+                    let row = &state.host_logits_batch[j * N_VOCAB..(j + 1) * N_VOCAB];
+                    if let Some(repl) = sampler.verify_draft_stochastic(
+                        row,
+                        drafts[j],
+                        Some(&draft_probs[j]),
+                    ) {
+                        rej_tok = Some(repl);
+                        break;
+                    }
+                    n_acc += 1;
+                }
+                match rej_tok {
+                    Some(t) => t,
+                    None => sampler.sample(
+                        &state.host_logits_batch[k_draft * N_VOCAB..(k_draft + 1) * N_VOCAB],
+                    ),
+                }
+            };
             mtp_accepted += n_acc;
 
             // Rollback trunk KV & GDN state if not all drafts accepted
@@ -1259,12 +1341,7 @@ fn main() -> Result<(), String> {
                 state.rollback_gdn_to_slot(&hip, n_acc)?;
             }
 
-            // Rewind MTP KV cache back to right after the lead batch (which used TRUE trunk h_nextn!).
-            // The chain rows after it used MTP's own h_out, so we will overwrite them on the next
-            // iteration with the TRUE trunk h_nextn[0..=n_acc] we just computed!
             state.mtp_kv_pos = mtp_kv_base + n_lead;
-
-            let bonus_tok = target_ids[n_acc];
 
             // Prepare next iteration's MTP lead batch:
             //   (d_0, h_0) at pos cur_mrope_pos+1, ..., (d_{n_acc-1}, h_{n_acc-1}) at cur_mrope_pos+n_acc,

@@ -142,7 +142,7 @@ Point any OpenAI-compatible agent harness (Cline, Roo Code, OpenCode, Aider, Pyt
 | `--system <text>` | — | Optional system prompt |
 | `-n, --max-tokens <N>` | `256` (`2048` server) | Maximum tokens to generate |
 | `-c, --ctx-len <N>` | `4096` (`8192` server) | KV cache capacity |
-| `--temp <F>` | `0.0` | Sampling temperature (`0.0` = greedy; MTP currently requires greedy) |
+| `--temp <F>` | `0.0` | Sampling temperature (`0.0` = greedy; `--mtp` and `--lookup` also support lossless rejection sampling for `--temp > 0`) |
 | `--top-k`, `--top-p`, `--min-p`, `--seed` | `20`, `0.95`, `0.05`, `42` | Sampling parameters when `--temp > 0` |
 | `--mtp <K>` / `--no-mtp` | `2` | MTP speculative draft steps (`0..4`) |
 | `--lookup [K]` | off | Zero-weight prompt-lookup n-gram drafting (`1..4`, works with `--no-mtp`) |

@@ -151,6 +151,7 @@ pub struct BonsaiState {
     pub host_argmax: PinnedBuf,
     pub host_small_in: PinnedBuf, // [16] i32 for fast async token/pos/kv_pos upload
     pub host_logits: Vec<f32>,
+    pub host_logits_batch: Vec<f32>,
 }
 
 pub fn register_all_kernels(hip: &mut HipContext) -> Result<(), String> {
@@ -454,6 +455,7 @@ impl BonsaiState {
             host_argmax: hip.alloc_pinned(snap_slots * 4)?,
             host_small_in: hip.alloc_pinned(128)?,
             host_logits: vec![0.0f32; N_VOCAB],
+            host_logits_batch: vec![0.0f32; snap_slots * N_VOCAB],
         })
     }
 
