@@ -29,6 +29,13 @@ pub const RMS_EPS: f32 = 1e-6;
 pub const MAX_MTP_DRAFT: usize = 4; // max verify batch = 1 + MAX_MTP_DRAFT = 5
 pub const TOPK_GPU: usize = 32;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogitTail {
+    None,
+    Argmax,
+    TopK32,
+}
+
 pub enum LayerWeights {
     GatedDeltaNet {
         attn_norm: DeviceBuf,
@@ -154,11 +161,16 @@ pub struct BonsaiState {
     // Outer [2] = gdn_parity (ping-pong S_before/S_after banks)
     // Inner [4] = Split-K tier: [0] <256, [1] 256..4095 (15), [2] 4096..16383 (30), [3] >=16384 (60)
     pub graph_decode_m1_greedy: [[Option<HipGraphExec>; 4]; 2],
+    pub graph_decode_m1_topk32: [[Option<HipGraphExec>; 4]; 2],
     pub graph_decode_m1_logits: [[Option<HipGraphExec>; 4]; 2],
     pub graph_verify_batch: [[[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT]; 2],
+    pub graph_verify_batch_topk32: [[[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT]; 2],
+    pub graph_verify_batch_logits: [[[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT]; 2],
     pub graph_gdn_replay: [[Option<HipGraphExec>; MAX_MTP_DRAFT]; 2],
-    pub graph_mtp_draft_m1: [Option<HipGraphExec>; 4], // chained m=1 draft from mtp_h_out
-    pub graph_mtp_lead: [[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT + 1], // m=1..=5 lead from mtp_h_saved
+    pub graph_mtp_draft_m1: [Option<HipGraphExec>; 4], // chained m=1 draft from mtp_h_out (Argmax)
+    pub graph_mtp_draft_m1_topk32: [Option<HipGraphExec>; 4], // chained m=1 draft from mtp_h_out (TopK32)
+    pub graph_mtp_lead: [[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT + 1], // m=1..=5 lead from mtp_h_saved (Argmax)
+    pub graph_mtp_lead_topk32: [[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT + 1], // m=1..=5 lead from mtp_h_saved (TopK32)
 
     // Pinned host staging
     pub host_argmax: PinnedBuf,
@@ -493,13 +505,22 @@ impl BonsaiState {
             mtp_h_saved: hip.alloc(snap_slots * N_EMBD * 4)?,
             mtp_h_prompt_saved: hip.alloc(N_EMBD * 4)?,
             graph_decode_m1_greedy: std::array::from_fn(|_| [None, None, None, None]),
+            graph_decode_m1_topk32: std::array::from_fn(|_| [None, None, None, None]),
             graph_decode_m1_logits: std::array::from_fn(|_| [None, None, None, None]),
             graph_verify_batch: std::array::from_fn(|_| {
                 std::array::from_fn(|_| [None, None, None, None])
             }),
+            graph_verify_batch_topk32: std::array::from_fn(|_| {
+                std::array::from_fn(|_| [None, None, None, None])
+            }),
+            graph_verify_batch_logits: std::array::from_fn(|_| {
+                std::array::from_fn(|_| [None, None, None, None])
+            }),
             graph_gdn_replay: std::array::from_fn(|_| std::array::from_fn(|_| None)),
             graph_mtp_draft_m1: [None, None, None, None],
+            graph_mtp_draft_m1_topk32: [None, None, None, None],
             graph_mtp_lead: std::array::from_fn(|_| [None, None, None, None]),
+            graph_mtp_lead_topk32: std::array::from_fn(|_| [None, None, None, None]),
             host_argmax: hip.alloc_pinned(snap_slots * 4)?,
             host_topk_vals: hip.alloc_pinned(snap_slots * TOPK_GPU * 4)?,
             host_topk_ids: hip.alloc_pinned(snap_slots * TOPK_GPU * 4)?,
@@ -633,9 +654,35 @@ impl BonsaiState {
                         if self.graph_verify_batch[parity][m_idx][sk_idx].is_none() {
                             hip.begin_capture()?;
                             launch_embed_tokens(hip, model, self.tokens_dev.ptr(), self.x.ptr(), m)?;
-                            enqueue_trunk_body(hip, model, self, m, m, true, true, attn_splits)?;
+                            enqueue_trunk_body(
+                                hip,
+                                model,
+                                self,
+                                m,
+                                m,
+                                true,
+                                LogitTail::Argmax,
+                                attn_splits,
+                            )?;
                             let exec = hip.end_capture()?;
                             self.graph_verify_batch[parity][m_idx][sk_idx] = Some(exec);
+                            count += 1;
+                        }
+                        if self.graph_verify_batch_topk32[parity][m_idx][sk_idx].is_none() {
+                            hip.begin_capture()?;
+                            launch_embed_tokens(hip, model, self.tokens_dev.ptr(), self.x.ptr(), m)?;
+                            enqueue_trunk_body(
+                                hip,
+                                model,
+                                self,
+                                m,
+                                m,
+                                true,
+                                LogitTail::TopK32,
+                                attn_splits,
+                            )?;
+                            let exec = hip.end_capture()?;
+                            self.graph_verify_batch_topk32[parity][m_idx][sk_idx] = Some(exec);
                             count += 1;
                         }
                     }
@@ -652,6 +699,27 @@ impl BonsaiState {
                 }
             }
             self.gdn_parity = 0;
+        } else {
+            // Unspeculated --no-mtp server mode: pre-warm parity 0 decode_m1 (greedy + topk32)
+            self.gdn_parity = 0;
+            for &(slot, attn_splits) in tiers {
+                if self.graph_decode_m1_greedy[0][slot].is_none() {
+                    hip.begin_capture()?;
+                    launch_embed_tokens(hip, model, self.tokens_dev.ptr(), self.x.ptr(), 1)?;
+                    enqueue_trunk_body(hip, model, self, 1, 1, false, LogitTail::Argmax, attn_splits)?;
+                    let exec = hip.end_capture()?;
+                    self.graph_decode_m1_greedy[0][slot] = Some(exec);
+                    count += 1;
+                }
+                if self.graph_decode_m1_topk32[0][slot].is_none() {
+                    hip.begin_capture()?;
+                    launch_embed_tokens(hip, model, self.tokens_dev.ptr(), self.x.ptr(), 1)?;
+                    enqueue_trunk_body(hip, model, self, 1, 1, false, LogitTail::TopK32, attn_splits)?;
+                    let exec = hip.end_capture()?;
+                    self.graph_decode_m1_topk32[0][slot] = Some(exec);
+                    count += 1;
+                }
+            }
         }
 
         if active_mtp > 0 {
@@ -664,9 +732,34 @@ impl BonsaiState {
                 for &(slot, mtp_splits) in tiers {
                     if self.graph_mtp_draft_m1[slot].is_none() {
                         hip.begin_capture()?;
-                        enqueue_mtp_draft(hip, model, mtp, self, self.mtp_h_out.ptr(), 1, mtp_splits)?;
+                        enqueue_mtp_draft(
+                            hip,
+                            model,
+                            mtp,
+                            self,
+                            self.mtp_h_out.ptr(),
+                            1,
+                            mtp_splits,
+                            LogitTail::Argmax,
+                        )?;
                         let exec = hip.end_capture()?;
                         self.graph_mtp_draft_m1[slot] = Some(exec);
+                        count += 1;
+                    }
+                    if self.graph_mtp_draft_m1_topk32[slot].is_none() {
+                        hip.begin_capture()?;
+                        enqueue_mtp_draft(
+                            hip,
+                            model,
+                            mtp,
+                            self,
+                            self.mtp_h_out.ptr(),
+                            1,
+                            mtp_splits,
+                            LogitTail::TopK32,
+                        )?;
+                        let exec = hip.end_capture()?;
+                        self.graph_mtp_draft_m1_topk32[slot] = Some(exec);
                         count += 1;
                     }
                     for m in 1..=max_lead.min(MAX_MTP_DRAFT + 1) {
@@ -680,9 +773,26 @@ impl BonsaiState {
                                 self.mtp_h_saved.ptr(),
                                 m,
                                 mtp_splits,
+                                LogitTail::Argmax,
                             )?;
                             let exec = hip.end_capture()?;
                             self.graph_mtp_lead[m - 1][slot] = Some(exec);
+                            count += 1;
+                        }
+                        if self.graph_mtp_lead_topk32[m - 1][slot].is_none() {
+                            hip.begin_capture()?;
+                            enqueue_mtp_draft(
+                                hip,
+                                model,
+                                mtp,
+                                self,
+                                self.mtp_h_saved.ptr(),
+                                m,
+                                mtp_splits,
+                                LogitTail::TopK32,
+                            )?;
+                            let exec = hip.end_capture()?;
+                            self.graph_mtp_lead_topk32[m - 1][slot] = Some(exec);
                             count += 1;
                         }
                     }
@@ -1215,7 +1325,7 @@ fn enqueue_trunk_body(
     m: usize,
     compute_logits_count: usize,
     record_gdn_snaps: bool,
-    run_argmax: bool,
+    logit_tail: LogitTail,
     attn_splits: i32,
 ) -> Result<(), String> {
     let mut gdn_idx = 0usize;
@@ -1757,8 +1867,20 @@ fn enqueue_trunk_body(
             state.logits.ptr(),
             compute_logits_count,
         )?;
-        if run_argmax {
-            launch_argmax(hip, state.logits.ptr(), state.argmax_dev.ptr(), compute_logits_count)?;
+        match logit_tail {
+            LogitTail::Argmax => {
+                launch_argmax(hip, state.logits.ptr(), state.argmax_dev.ptr(), compute_logits_count)?;
+            }
+            LogitTail::TopK32 => {
+                launch_topk32(
+                    hip,
+                    state.logits.ptr(),
+                    state.topk_vals_dev.ptr(),
+                    state.topk_ids_dev.ptr(),
+                    compute_logits_count,
+                )?;
+            }
+            LogitTail::None => {}
         }
     } else {
         launch_rmsnorm_f32(
@@ -1795,7 +1917,7 @@ pub fn forward_trunk_from_x(
         m,
         compute_logits_count,
         record_gdn_snaps,
-        false,
+        LogitTail::None,
         attn_splits,
     )?;
     state.kv_pos += m;
@@ -1832,48 +1954,57 @@ pub fn decode_step_m1(
 
     let (slot, attn_splits) = splitk_tier_and_splits(state.kv_pos);
     let parity = state.gdn_parity;
+    let tail = if greedy {
+        LogitTail::Argmax
+    } else if use_gpu_topk {
+        LogitTail::TopK32
+    } else {
+        LogitTail::None
+    };
 
     if use_graph {
-        let need_capture = if greedy {
-            state.graph_decode_m1_greedy[parity][slot].is_none()
-        } else {
-            state.graph_decode_m1_logits[parity][slot].is_none()
+        let need_capture = match tail {
+            LogitTail::Argmax => state.graph_decode_m1_greedy[parity][slot].is_none(),
+            LogitTail::TopK32 => state.graph_decode_m1_topk32[parity][slot].is_none(),
+            LogitTail::None => state.graph_decode_m1_logits[parity][slot].is_none(),
         };
         if need_capture {
             hip.sync()?;
             hip.begin_capture()?;
             launch_embed_tokens(hip, model, state.tokens_dev.ptr(), state.x.ptr(), 1)?;
-            enqueue_trunk_body(hip, model, state, 1, 1, false, greedy, attn_splits)?;
+            enqueue_trunk_body(hip, model, state, 1, 1, false, tail, attn_splits)?;
             let exec = hip.end_capture()?;
-            if greedy {
-                state.graph_decode_m1_greedy[parity][slot] = Some(exec);
-            } else {
-                state.graph_decode_m1_logits[parity][slot] = Some(exec);
+            match tail {
+                LogitTail::Argmax => state.graph_decode_m1_greedy[parity][slot] = Some(exec),
+                LogitTail::TopK32 => state.graph_decode_m1_topk32[parity][slot] = Some(exec),
+                LogitTail::None => state.graph_decode_m1_logits[parity][slot] = Some(exec),
             }
         }
-        let g = if greedy {
-            state.graph_decode_m1_greedy[parity][slot].as_ref().unwrap()
-        } else {
-            state.graph_decode_m1_logits[parity][slot].as_ref().unwrap()
+        let g = match tail {
+            LogitTail::Argmax => state.graph_decode_m1_greedy[parity][slot].as_ref().unwrap(),
+            LogitTail::TopK32 => state.graph_decode_m1_topk32[parity][slot].as_ref().unwrap(),
+            LogitTail::None => state.graph_decode_m1_logits[parity][slot].as_ref().unwrap(),
         };
         hip.launch_graph(g)?;
     } else {
         launch_embed_tokens(hip, model, state.tokens_dev.ptr(), state.x.ptr(), 1)?;
-        enqueue_trunk_body(hip, model, state, 1, 1, false, greedy, attn_splits)?;
+        enqueue_trunk_body(hip, model, state, 1, 1, false, tail, attn_splits)?;
     }
 
     state.kv_pos += 1;
 
-    if greedy {
-        let out_slice = state.host_argmax.as_mut_slice::<i32>(1);
-        hip.download_async(out_slice, &state.argmax_dev)?;
-        hip.sync()?;
-        Ok(Some(state.host_argmax.as_slice::<i32>(1)[0] as u32))
-    } else if use_gpu_topk {
-        topk32_logits_gpu(hip, state, 1)?;
-        Ok(None)
-    } else {
-        Ok(None)
+    match tail {
+        LogitTail::Argmax => {
+            let out_slice = state.host_argmax.as_mut_slice::<i32>(1);
+            hip.download_async(out_slice, &state.argmax_dev)?;
+            hip.sync()?;
+            Ok(Some(state.host_argmax.as_slice::<i32>(1)[0] as u32))
+        }
+        LogitTail::TopK32 => {
+            download_topk32_gpu(hip, state, 1)?;
+            Ok(None)
+        }
+        LogitTail::None => Ok(None),
     }
 }
 
@@ -1914,39 +2045,70 @@ pub fn verify_batch_mtp(
     let (sk_idx, attn_splits) = splitk_tier_and_splits(state.kv_pos);
     let m_idx = m - 2;
     let parity = state.gdn_parity;
+    let tail = if greedy {
+        LogitTail::Argmax
+    } else if use_gpu_topk {
+        LogitTail::TopK32
+    } else {
+        LogitTail::None
+    };
 
     if use_graph {
-        if state.graph_verify_batch[parity][m_idx][sk_idx].is_none() {
+        let need_capture = match tail {
+            LogitTail::Argmax => state.graph_verify_batch[parity][m_idx][sk_idx].is_none(),
+            LogitTail::TopK32 => state.graph_verify_batch_topk32[parity][m_idx][sk_idx].is_none(),
+            LogitTail::None => state.graph_verify_batch_logits[parity][m_idx][sk_idx].is_none(),
+        };
+        if need_capture {
             hip.sync()?;
             hip.begin_capture()?;
             launch_embed_tokens(hip, model, state.tokens_dev.ptr(), state.x.ptr(), m)?;
-            enqueue_trunk_body(hip, model, state, m, m, true, true, attn_splits)?;
+            enqueue_trunk_body(hip, model, state, m, m, true, tail, attn_splits)?;
             let exec = hip.end_capture()?;
-            state.graph_verify_batch[parity][m_idx][sk_idx] = Some(exec);
+            match tail {
+                LogitTail::Argmax => state.graph_verify_batch[parity][m_idx][sk_idx] = Some(exec),
+                LogitTail::TopK32 => {
+                    state.graph_verify_batch_topk32[parity][m_idx][sk_idx] = Some(exec);
+                }
+                LogitTail::None => {
+                    state.graph_verify_batch_logits[parity][m_idx][sk_idx] = Some(exec);
+                }
+            }
         }
-        hip.launch_graph(state.graph_verify_batch[parity][m_idx][sk_idx].as_ref().unwrap())?;
+        let g = match tail {
+            LogitTail::Argmax => state.graph_verify_batch[parity][m_idx][sk_idx].as_ref().unwrap(),
+            LogitTail::TopK32 => {
+                state.graph_verify_batch_topk32[parity][m_idx][sk_idx].as_ref().unwrap()
+            }
+            LogitTail::None => {
+                state.graph_verify_batch_logits[parity][m_idx][sk_idx].as_ref().unwrap()
+            }
+        };
+        hip.launch_graph(g)?;
     } else {
         launch_embed_tokens(hip, model, state.tokens_dev.ptr(), state.x.ptr(), m)?;
-        enqueue_trunk_body(hip, model, state, m, m, true, true, attn_splits)?;
+        enqueue_trunk_body(hip, model, state, m, m, true, tail, attn_splits)?;
     }
 
     state.kv_pos += m;
 
-    if greedy {
-        let out_slice = state.host_argmax.as_mut_slice::<i32>(m);
-        hip.download_async(out_slice, &state.argmax_dev)?;
-        hip.sync()?;
-        Ok(state
-            .host_argmax
-            .as_slice::<i32>(m)
-            .iter()
-            .map(|&x| x as u32)
-            .collect())
-    } else if use_gpu_topk {
-        topk32_logits_gpu(hip, state, m)?;
-        Ok(Vec::new())
-    } else {
-        Ok(Vec::new())
+    match tail {
+        LogitTail::Argmax => {
+            let out_slice = state.host_argmax.as_mut_slice::<i32>(m);
+            hip.download_async(out_slice, &state.argmax_dev)?;
+            hip.sync()?;
+            Ok(state
+                .host_argmax
+                .as_slice::<i32>(m)
+                .iter()
+                .map(|&x| x as u32)
+                .collect())
+        }
+        LogitTail::TopK32 => {
+            download_topk32_gpu(hip, state, m)?;
+            Ok(Vec::new())
+        }
+        LogitTail::None => Ok(Vec::new()),
     }
 }
 
@@ -1967,6 +2129,21 @@ pub fn argmax_logits_gpu(
         .collect())
 }
 
+/// Download already-computed top-32 `(vals, ids)` (`count * 256` bytes) via pinned memory.
+#[inline]
+pub fn download_topk32_gpu(
+    hip: &HipContext,
+    state: &mut BonsaiState,
+    count: usize,
+) -> Result<(), String> {
+    let n = count * TOPK_GPU;
+    let vals_slice = state.host_topk_vals.as_mut_slice::<f32>(n);
+    hip.download_async(vals_slice, &state.topk_vals_dev)?;
+    let ids_slice = state.host_topk_ids.as_mut_slice::<i32>(n);
+    hip.download_async(ids_slice, &state.topk_ids_dev)?;
+    hip.sync()
+}
+
 /// Extract exact sorted top-32 `(vals, ids)` on GPU for `count` rows (`1..=5`) and download
 /// only `count * 256` bytes via pinned memory into `state.host_topk_vals` / `state.host_topk_ids`.
 pub fn topk32_logits_gpu(
@@ -1981,12 +2158,7 @@ pub fn topk32_logits_gpu(
         state.topk_ids_dev.ptr(),
         count,
     )?;
-    let n = count * TOPK_GPU;
-    let vals_slice = state.host_topk_vals.as_mut_slice::<f32>(n);
-    hip.download_async(vals_slice, &state.topk_vals_dev)?;
-    let ids_slice = state.host_topk_ids.as_mut_slice::<i32>(n);
-    hip.download_async(ids_slice, &state.topk_ids_dev)?;
-    hip.sync()
+    download_topk32_gpu(hip, state, count)
 }
 
 /// Fast zero-weight Prompt-Lookup / N-gram drafter (ideal for coding agents, edits & RAG!).
@@ -2099,6 +2271,7 @@ fn enqueue_mtp_draft(
     h_in_ptr: *mut c_void,
     m: usize,
     mtp_splits: i32,
+    logit_tail: LogitTail,
 ) -> Result<(), String> {
     let last = m - 1;
     launch_embed_tokens(hip, model, state.tokens_dev.ptr(), state.mtp_e.ptr(), m)?;
@@ -2257,7 +2430,17 @@ fn enqueue_mtp_draft(
         1,
     )?;
     launch_pq2_matmul(hip, &model.output, state.x_rot_f16.ptr(), ptr::null_mut(), state.logits.ptr(), 1)?;
-    launch_argmax(hip, state.logits.ptr(), state.argmax_dev.ptr(), 1)
+    match logit_tail {
+        LogitTail::Argmax => launch_argmax(hip, state.logits.ptr(), state.argmax_dev.ptr(), 1),
+        LogitTail::TopK32 => launch_topk32(
+            hip,
+            state.logits.ptr(),
+            state.topk_vals_dev.ptr(),
+            state.topk_ids_dev.ptr(),
+            1,
+        ),
+        LogitTail::None => Ok(()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2304,7 +2487,18 @@ pub fn forward_mtp_step(
                 hip.upload_async(&state.mtp_last_kv_pos_dev, &s[23..24])?;
 
                 let (slot, mtp_splits) = splitk_tier_and_splits(state.mtp_kv_pos + m - 1);
-                let need_cap = if is_chained {
+                let tail = if use_gpu_topk {
+                    LogitTail::TopK32
+                } else {
+                    LogitTail::Argmax
+                };
+                let need_cap = if use_gpu_topk {
+                    if is_chained {
+                        state.graph_mtp_draft_m1_topk32[slot].is_none()
+                    } else {
+                        state.graph_mtp_lead_topk32[m - 1][slot].is_none()
+                    }
+                } else if is_chained {
                     state.graph_mtp_draft_m1[slot].is_none()
                 } else {
                     state.graph_mtp_lead[m - 1][slot].is_none()
@@ -2312,15 +2506,27 @@ pub fn forward_mtp_step(
                 if need_cap {
                     hip.sync()?;
                     hip.begin_capture()?;
-                    enqueue_mtp_draft(hip, model, mtp, state, h_in_ptr, m, mtp_splits)?;
+                    enqueue_mtp_draft(hip, model, mtp, state, h_in_ptr, m, mtp_splits, tail)?;
                     let exec = hip.end_capture()?;
-                    if is_chained {
+                    if use_gpu_topk {
+                        if is_chained {
+                            state.graph_mtp_draft_m1_topk32[slot] = Some(exec);
+                        } else {
+                            state.graph_mtp_lead_topk32[m - 1][slot] = Some(exec);
+                        }
+                    } else if is_chained {
                         state.graph_mtp_draft_m1[slot] = Some(exec);
                     } else {
                         state.graph_mtp_lead[m - 1][slot] = Some(exec);
                     }
                 }
-                let g = if is_chained {
+                let g = if use_gpu_topk {
+                    if is_chained {
+                        state.graph_mtp_draft_m1_topk32[slot].as_ref().unwrap()
+                    } else {
+                        state.graph_mtp_lead_topk32[m - 1][slot].as_ref().unwrap()
+                    }
+                } else if is_chained {
                     state.graph_mtp_draft_m1[slot].as_ref().unwrap()
                 } else {
                     state.graph_mtp_lead[m - 1][slot].as_ref().unwrap()
@@ -2329,7 +2535,7 @@ pub fn forward_mtp_step(
                 state.mtp_kv_pos += m;
 
                 if use_gpu_topk {
-                    topk32_logits_gpu(hip, state, 1)?;
+                    download_topk32_gpu(hip, state, 1)?;
                     return Ok(None);
                 } else {
                     let out_slice = state.host_argmax.as_mut_slice::<i32>(1);

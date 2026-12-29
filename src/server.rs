@@ -115,7 +115,7 @@ pub fn run_server(
             free as f64 / 1e9
         );
     }
-    if cfg.use_graph && (enable_mtp_alloc || cfg.lookup_draft > 0) {
+    if cfg.use_graph {
         let tw = Instant::now();
         let n_graphs = state.prewarm_graphs(
             &hip,
@@ -123,10 +123,21 @@ pub fn run_server(
             if enable_mtp_alloc { cfg.mtp_draft } else { 0 },
             if enable_mtp_alloc { 0 } else { cfg.lookup_draft },
         )?;
+        let vram_msg = hip
+            .mem_info()
+            .map(|(free, total)| {
+                format!(
+                    ", VRAM used: {:.2} GB, free: {:.2} GB",
+                    (total - free) as f64 / 1e9,
+                    free as f64 / 1e9
+                )
+            })
+            .unwrap_or_default();
         eprintln!(
-            "[graph] Pre-warmed {} HIP Graphs in {:.0} ms (zero cold-capture stalls on first turn)",
+            "[graph] Pre-warmed {} HIP Graphs (greedy + topk32) in {:.0} ms (zero cold-capture stalls on first turn{})",
             n_graphs,
-            tw.elapsed().as_secs_f64() * 1000.0
+            tw.elapsed().as_secs_f64() * 1000.0,
+            vram_msg
         );
     }
     let mut cache = PrefixCache::empty();

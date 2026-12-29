@@ -81,20 +81,21 @@ cargo build --release
 
 ### Text Generation
 ```powershell
-# Default greedy decode with MTP (2 draft steps) and HIP Graphs
+# Default greedy decode with MTP (3 draft steps) and HIP Graphs
 .\target\release\bonsai-gfx1101.exe -p "Explain RDNA3 Wave32 in 3 sentences."
 
-# Higher MTP draft depth (best for structured/code output)
-.\target\release\bonsai-gfx1101.exe --mtp 3 --bench -p "Write a Rust ring buffer."
+# Benchmark decode/prefill/MTP timings
+.\target\release\bonsai-gfx1101.exe --bench -p "Write a Rust ring buffer."
 
-# Disable MTP (single-token decode) or enable thinking mode
+# Opt-in overrides: other MTP depths (--mtp 1/2/4), single-token decode (--no-mtp), or thinking mode
 .\target\release\bonsai-gfx1101.exe --no-mtp -p "Hello!"
+.\target\release\bonsai-gfx1101.exe --mtp 2 -p "Hello!"
 .\target\release\bonsai-gfx1101.exe --think -p "Solve 17 * 23."
 ```
 
 ### Multimodal (Vision + Text)
 ```powershell
-.\target\release\bonsai-gfx1101.exe --image path\to\photo.png --mtp 3 -p "Describe this image in detail."
+.\target\release\bonsai-gfx1101.exe --image path\to\photo.png -p "Describe this image in detail."
 ```
 
 ### OpenAI-Compatible HTTP Server (For Agents)
@@ -102,17 +103,17 @@ cargo build --release
 Run from **Windows Command Prompt (`cmd`)** in the repository folder:
 
 ```bat
-rem Start server on 127.0.0.1:8080 (auto-sizes ctx while leaving >=1.5 GiB free in Task Manager, FP32 GDN SSM state)
-target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 --mtp 3
+rem Start server on 127.0.0.1:8080 (defaults: mtp=3, vision=on, FP32 GDN SSM, auto-sized ctx leaving >=1.5 GiB free in Task Manager)
+target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080
 
 rem Explicitly force full 128K context inside 16 GB VRAM
-target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 -c 131072 --mtp 3
+target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 -c 131072
 
-rem Coding-agent mode without MTP weights: fast ~66 tok/s fallback + 142-189 tok/s prompt-lookup edits
+rem Coding-agent mode without MTP weights: fast ~66 tok/s fallback + 142-192 tok/s prompt-lookup edits
 target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 --no-mtp --lookup 4
 
 rem Disable multimodal vision auto-loading to save ~0.93 GB VRAM
-target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 --mtp 3 --no-vision
+target\release\bonsai-gfx1101.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --serve 127.0.0.1:8080 --no-vision
 ```
 *(In PowerShell, prefix the executable with `.\`, e.g. `.\target\release\bonsai-gfx1101.exe ...`.)*
 Point any OpenAI-compatible agent harness (Cline, Roo Code, OpenCode, Aider, Python `openai` SDK, etc.) at `http://127.0.0.1:8080/v1` with model `Ternary-Bonsai-2.5-27B`:
@@ -144,7 +145,7 @@ Point any OpenAI-compatible agent harness (Cline, Roo Code, OpenCode, Aider, Pyt
 | `-c, --ctx-len <N>` | `4096` (auto up to `131072` server) | KV cache capacity (`--serve` auto-sizes to leave `>= 1.5 GiB` free VRAM in Task Manager incl. WDDM + side slot) |
 | `--temp <F>` | `0.0` | Sampling temperature (`0.0` = greedy; `--mtp` and `--lookup` also support lossless rejection sampling for `--temp > 0`) |
 | `--top-k`, `--top-p`, `--min-p`, `--seed` | `20`, `0.95`, `0.05`, `42` | Sampling parameters when `--temp > 0` |
-| `--mtp <K>` / `--no-mtp` | `2` | MTP speculative draft steps (`0..4`) |
+| `--mtp <K>` / `--no-mtp` | `3` | MTP speculative draft steps (`0..4`; pass `--mtp 1/2/4` or `--no-mtp` to override) |
 | `--lookup [K]` | off | Zero-weight prompt-lookup n-gram drafting (`1..4`, works with `--no-mtp`) |
 | `--no-graph` | enabled | Disable HIP Graph capture/replay |
 | `--fp32-ssm` / `--fp16-ssm` | `--fp32-ssm` | Lossless FP32 GDN SSM state (default) or opt-in factorized FP16 ($S = c \cdot U$; alias `--fp16-ssdm`) |

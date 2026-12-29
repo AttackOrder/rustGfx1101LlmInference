@@ -70,7 +70,7 @@ fn parse_args() -> CliArgs {
         top_p: 0.95,
         min_p: 0.05,
         seed: 42,
-        mtp_draft: 2,
+        mtp_draft: 3,
         lookup_draft: 0,
         use_graph: true,
         fp32_ssm: true,
@@ -239,7 +239,7 @@ fn parse_args() -> CliArgs {
                      \t-n, --max-tokens <N>     Tokens to generate (default: 256 CLI, 2048 server)\n\
                      \t-c, --ctx-len <N>        KV cache capacity (default: 4096 CLI, auto up to 131072 in server leaving >=1.5 GiB free in Task Manager)\n\
                      \t--temp <F>               Temperature (0 = greedy, default: 0.0)\n\
-                     \t--mtp <K>                MTP speculative draft steps 0..4 (default: 2)\n\
+                     \t--mtp <K>                MTP speculative draft steps 0..4 (default: 3)\n\
                      \t--no-mtp                 Disable MTP speculative decoding\n\
                      \t--lookup [K]             Prompt-lookup n-gram drafting 1..4 (works w/ --no-mtp!)\n\
                      \t--no-graph               Disable HIP Graph capture/replay\n\
