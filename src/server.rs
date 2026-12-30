@@ -7,10 +7,11 @@
 //!   multimodal `image_url` data URLs / local paths)
 //! - `POST /v1/completions` (raw prompt completions, streaming & non-streaming)
 //! - In-place KV + Gated DeltaNet + MTP prefix caching across multi-turn agent loops.
+//! - Host-RAM LRU of system+tools / fork-point prefix checkpoints (`--ram-prefix-cache-mb`).
 
-use crate::hip::HipContext;
+use crate::hip::{HipContext, PinnedBuf};
 use crate::model::{
-    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, SamplingParamsDev, argmax_logits_gpu,
+    BonsaiModel, BonsaiState, CKPT_ALIGN, CKPT_MTP_ROWS, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, SamplingParamsDev, argmax_logits_gpu,
     choose_stage2_ext, decode_step_m1, draft_prompt_lookup, draft_prompt_lookup_strong,
     forward_mtp_step, forward_trunk_from_x, launch_embed_tokens, mtp_draft_stage1,
     mtp_draft_stage2, topk32_logits_gpu, verify_batch_mtp,
@@ -21,7 +22,7 @@ use crate::vision::{EncodedImage, VisionEncoder};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,6 +47,7 @@ pub struct ServerConfig {
     pub fp32_ssm: bool,
     pub default_thinking: bool,
     pub max_pixels: usize,
+    pub ram_prefix_cache_mb: usize,
 }
 
 struct PrefixCache {
@@ -83,6 +85,272 @@ impl PrefixCache {
         self.last_was_stream = false;
         self.last_had_tools = false;
     }
+}
+
+// ============================================================================
+// Host-RAM Prefix Checkpoint Cache (primary slot only)
+// ============================================================================
+
+/// Shortest prefix worth checkpointing or fork-splitting.
+const RAM_CKPT_MIN_TOKENS: usize = 256;
+/// A fork checkpoint must reach at least this far past the nearest shallower checkpoint. Without
+/// this, every new chat on a cached system prompt would store another ~500 MB copy of it just to
+/// cover the 2-3 template tokens that open the user turn.
+const RAM_FORK_MIN_GAIN: usize = 64;
+/// At most this many fork splits per request (the deepest ones win).
+const RAM_FORK_MAX_SPLITS: usize = 2;
+/// Shortest tail left after a checkpoint. Chunks of <= 7 tokens run on the decode kernels, which
+/// round differently from the prefill kernels.
+const RAM_CKPT_MIN_TAIL: usize = 8;
+/// Shortest chunk a cold / RAM-restored prefill may end on a boundary with (multiple of
+/// `CKPT_ALIGN`, > `CKPT_MTP_ROWS`), so chunks never drop to the differently rounding small-M kernels.
+const CANONICAL_MIN_CHUNK: usize = 24;
+const MIB: f64 = 1048576.0; // log units match --ram-prefix-cache-mb
+const RAM_HISTORY_MAX_PROMPTS: usize = 64;
+const RAM_HISTORY_MAX_TOKENS: usize = 2_000_000; // 8 MB of token IDs
+
+struct RamCheckpoint {
+    tokens: Vec<u32>,
+    blob: PinnedBuf,
+    last_used: u64,
+}
+
+impl RamCheckpoint {
+    fn bytes(&self) -> usize {
+        self.blob.bytes + self.tokens.len() * 4
+    }
+}
+
+/// Bounded LRU of exact-token prefix checkpoints in system RAM, plus the token IDs of recent
+/// prompts used to find fork points. Recurrent GDN state cannot be rewound, so a prefix is only
+/// reusable if it was snapshotted while a prefill was standing exactly at its last token.
+struct RamPrefixCache {
+    budget: usize,
+    used: usize,
+    clock: u64,
+    entries: Vec<RamCheckpoint>,
+    history: VecDeque<Vec<u32>>,
+}
+
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+impl RamPrefixCache {
+    fn new(budget_mb: usize) -> Option<Self> {
+        (budget_mb > 0).then(|| Self {
+            budget: budget_mb.saturating_mul(1 << 20),
+            used: 0,
+            clock: 0,
+            entries: Vec::new(),
+            history: VecDeque::new(),
+        })
+    }
+
+    /// Deepest checkpoint that is a prefix of `text` and leaves a non-trivial tail of the `n_prompt`
+    /// tokens to prefill (`text` = prompt tokens before the first image).
+    fn lookup(&self, text: &[u32], n_prompt: usize) -> Option<usize> {
+        (0..self.entries.len())
+            .filter(|&i| {
+                let t = &self.entries[i].tokens;
+                t.len() + RAM_CKPT_MIN_TAIL <= n_prompt && text.starts_with(t)
+            })
+            .max_by_key(|&i| self.entries[i].tokens.len())
+    }
+
+    /// Mark every checkpoint on this prompt's path as used, shallowest last, so shared roots
+    /// outlive the deeper branches hanging off them.
+    fn touch_path(&mut self, text: &[u32]) {
+        let mut path: Vec<usize> = (0..self.entries.len())
+            .filter(|&i| text.starts_with(&self.entries[i].tokens))
+            .collect();
+        path.sort_by_key(|&i| std::cmp::Reverse(self.entries[i].tokens.len()));
+        for i in path {
+            self.clock += 1;
+            self.entries[i].last_used = self.clock;
+        }
+    }
+
+    /// Ascending positions in `(start, n_prompt)` where this prefill must stop and checkpoint:
+    /// the end of the leading system(+tools) block, and points where an earlier prompt diverged.
+    /// Both are rounded down to `CKPT_ALIGN` (at most 7 tokens are prefilled again on a hit), which
+    /// is what keeps a restored prefill bit-identical to an unsplit cold one.
+    fn plan_splits(
+        &self,
+        text: &[u32],
+        n_prompt: usize,
+        start: usize,
+        sys_end: usize,
+    ) -> Vec<(usize, &'static str)> {
+        let mut anchors: Vec<usize> = self
+            .entries
+            .iter()
+            .filter(|e| text.starts_with(&e.tokens))
+            .map(|e| e.tokens.len())
+            .collect();
+        let align = |p: usize| p / CKPT_ALIGN * CKPT_ALIGN;
+        let usable = |p: usize| {
+            p >= RAM_CKPT_MIN_TOKENS
+                && p >= start + CANONICAL_MIN_CHUNK
+                && p + RAM_CKPT_MIN_TAIL <= n_prompt
+        };
+        let sys_end = Some(align(sys_end)).filter(|&p| usable(p));
+        anchors.extend(sys_end);
+        let mut forks: Vec<usize> = self
+            .history
+            .iter()
+            .filter_map(|old| {
+                let p = common_prefix_len(old, text);
+                (p < old.len() && p < text.len()).then_some(align(p))
+            })
+            .filter(|&p| usable(p))
+            .collect();
+        forks.sort_unstable();
+        forks.dedup();
+        let mut accepted: Vec<usize> = Vec::new();
+        for p in forks {
+            if !anchors.iter().any(|&a| a <= p && p - a < RAM_FORK_MIN_GAIN) {
+                anchors.push(p);
+                accepted.push(p);
+            }
+        }
+        let forks = &accepted[accepted.len().saturating_sub(RAM_FORK_MAX_SPLITS)..];
+        let mut plan: Vec<(usize, &'static str)> = forks.iter().map(|&p| (p, "fork")).collect();
+        // A fork just before the end of the system block is the proven-shared one: keep only that.
+        plan.extend(
+            sys_end
+                .filter(|&s| !forks.iter().any(|&p| p < s && s - p < CANONICAL_MIN_CHUNK))
+                .map(|s| (s, "system")),
+        );
+        plan.sort_unstable();
+        plan
+    }
+
+    /// Remember a prompt's token IDs. A prompt that extends an older one replaces it, since any
+    /// later prompt forks from both at the same position.
+    fn remember(&mut self, text: &[u32]) {
+        if text.len() < RAM_CKPT_MIN_TOKENS {
+            return;
+        }
+        let seq = match self.history.iter().position(|h| h.starts_with(text)) {
+            Some(i) => self.history.remove(i).unwrap(),
+            None => text.to_vec(),
+        };
+        self.history.retain(|h| !seq.starts_with(h));
+        self.history.push_back(seq);
+        while self.history.len() > RAM_HISTORY_MAX_PROMPTS
+            || (self.history.len() > 1
+                && self.history.iter().map(Vec::len).sum::<usize>() > RAM_HISTORY_MAX_TOKENS)
+        {
+            self.history.pop_front();
+        }
+    }
+
+    /// Evict least-recently-used checkpoints until `need` more bytes fit in the budget.
+    fn make_room(&mut self, need: usize) -> usize {
+        let mut evicted = 0usize;
+        while self.used + need > self.budget {
+            let Some(i) = (0..self.entries.len()).min_by_key(|&i| self.entries[i].last_used) else {
+                break;
+            };
+            self.used -= self.entries.swap_remove(i).bytes();
+            evicted += 1;
+        }
+        evicted
+    }
+
+    /// Checkpoint the live prefix `tokens` (the GPU must stand exactly at its end). Returns the
+    /// latency in ms, or `None` if it was skipped: a failed snapshot must never fail the request.
+    fn save(
+        &mut self,
+        hip: &HipContext,
+        state: &BonsaiState,
+        tokens: &[u32],
+        h_rows: *mut std::ffi::c_void,
+        why: &str,
+    ) -> Option<f64> {
+        let need = state.host_ckpt_bytes(tokens.len()) + tokens.len() * 4;
+        if need > self.budget {
+            eprintln!(
+                "[cache/ram] skip {why} checkpoint @{}: {:.0} MB exceeds --ram-prefix-cache-mb",
+                tokens.len(),
+                need as f64 / MIB
+            );
+            return None;
+        }
+        let evicted = self.make_room(need);
+        // Drain pending prefill work first so the timing below covers only the snapshot itself.
+        let t0 = hip.sync().map(|_| Instant::now());
+        match t0.and_then(|t| state.save_host_ckpt(hip, h_rows).map(|b| (b, t))) {
+            Ok((blob, t)) => {
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                self.clock += 1;
+                let entry = RamCheckpoint {
+                    tokens: tokens.to_vec(),
+                    blob,
+                    last_used: self.clock,
+                };
+                self.used += entry.bytes();
+                self.entries.push(entry);
+                eprintln!(
+                    "[cache/ram] saved {why} checkpoint @{} tokens ({:.0} MB) in {:.1} ms | {} entries, {:.0}/{:.0} MB, evicted {}",
+                    tokens.len(),
+                    need as f64 / MIB,
+                    ms,
+                    self.entries.len(),
+                    self.used as f64 / MIB,
+                    self.budget as f64 / MIB,
+                    evicted
+                );
+                Some(ms)
+            }
+            Err(e) => {
+                eprintln!("[cache/ram] {why} checkpoint @{} skipped: {e}", tokens.len());
+                None
+            }
+        }
+    }
+}
+
+/// Byte length of the leading `<|im_start|>system ... <|im_end|>\n` block of a raw prompt, or 0.
+/// It must be followed by another `<|im_start|>` so that its end is an exact token boundary.
+fn raw_system_block_bytes(prompt: &str) -> usize {
+    if !prompt.starts_with("<|im_start|>system\n") {
+        return 0;
+    }
+    const END: &str = "<|im_end|>\n";
+    match prompt.find(END) {
+        Some(p) if prompt[p + END.len()..].starts_with("<|im_start|>") => p + END.len(),
+        _ => 0,
+    }
+}
+
+/// Tokenize a prompt whose first `sys_bytes` bytes are the leading system block. Returns the tokens
+/// and the block's token count. The text after the block opens with a special token, which the
+/// tokenizer never merges across, so this equals tokenizing the whole prompt at once.
+fn encode_with_system_boundary(tok: &Tokenizer, prompt: &str, sys_bytes: usize) -> (Vec<u32>, usize) {
+    let mut tokens = tok.encode(&prompt[..sys_bytes], true);
+    let sys_end = tokens.len();
+    tokens.extend(tok.encode(&prompt[sys_bytes..], true));
+    (tokens, sys_end)
+}
+
+/// Tool definitions as JSON lines in a canonical order (by function name, then by full text), so
+/// clients that enumerate the same toolset differently still produce identical leading tokens.
+/// Object keys are already sorted: `serde_json::Map` is a `BTreeMap` here.
+fn canonical_tool_lines(tools: &[Value]) -> Vec<String> {
+    let mut lines: Vec<(String, String)> = tools
+        .iter()
+        .map(|t| {
+            let name = t.get("function").unwrap_or(t).get("name").and_then(|v| v.as_str());
+            (
+                name.unwrap_or("").to_string(),
+                serde_json::to_string(t).unwrap_or_default(),
+            )
+        })
+        .collect();
+    lines.sort();
+    lines.into_iter().map(|(_, json)| json).collect()
 }
 
 pub fn run_server(
@@ -146,6 +414,14 @@ pub fn run_server(
     }
     let mut cache = PrefixCache::empty();
     let mut short_slot: Option<(BonsaiState, PrefixCache)> = None;
+    let mut ram_cache = RamPrefixCache::new(cfg.ram_prefix_cache_mb);
+    match &ram_cache {
+        Some(_) => eprintln!(
+            "[cache/ram] Host-RAM prefix checkpoints enabled (LRU budget {} MB, 0 bytes of VRAM)",
+            cfg.ram_prefix_cache_mb
+        ),
+        None => eprintln!("[cache/ram] Host-RAM prefix checkpoints disabled"),
+    }
     let mut req_counter: u64 = 1;
 
     let listener = TcpListener::bind(&cfg.bind_addr)
@@ -224,6 +500,7 @@ pub fn run_server(
                     vision.as_ref(),
                     &mut state,
                     &mut cache,
+                    &mut ram_cache,
                     &mut short_slot,
                     &cfg,
                 ) {
@@ -242,6 +519,7 @@ pub fn run_server(
                     &tok,
                     &mut state,
                     &mut cache,
+                    &mut ram_cache,
                     &cfg,
                 ) {
                     let _ = write_json_error(&mut stream, status, "invalid_request_error", &msg);
@@ -585,6 +863,7 @@ struct OpenAiFunctionCall {
 
 struct RenderedChat {
     prompt_text: String,
+    system_block_bytes: usize, // leading system+tools block (0 if the prompt has none)
     image_sources: Vec<String>,
     enable_thinking: bool,
 }
@@ -671,9 +950,9 @@ fn render_qwen35_chat(
             out.push_str("\n\n");
         }
         out.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>");
-        for tool in tools_slice {
+        for line in canonical_tool_lines(tools_slice) {
             out.push('\n');
-            out.push_str(&serde_json::to_string(tool).unwrap_or_default());
+            out.push_str(&line);
         }
         out.push_str("\n</tools>");
         out.push_str(
@@ -714,6 +993,8 @@ fn render_qwen35_chat(
         out.push_str(&system_text);
         out.push_str("<|im_end|>\n");
     }
+
+    let system_block_bytes = out.len();
 
     let body_msgs = &messages[first_non_sys..];
     for (idx, msg) in body_msgs.iter().enumerate() {
@@ -816,6 +1097,7 @@ fn render_qwen35_chat(
 
     Ok(RenderedChat {
         prompt_text: out,
+        system_block_bytes,
         image_sources,
         enable_thinking,
     })
@@ -1194,6 +1476,8 @@ struct GenStats {
     spec_accepted: usize,
     spec_verify_calls: usize,
     spec_lookup_rounds: usize,
+    ram_restore: Option<(usize, f64)>, // (tokens, H2D ms)
+    ram_save_ms: f64,
 }
 
 fn load_image_from_url(
@@ -1230,7 +1514,9 @@ fn run_generation<F>(
     tok: &Tokenizer,
     state: &mut BonsaiState,
     cache: &mut PrefixCache,
+    mut ram_cache: Option<&mut RamPrefixCache>, // None: disabled, or this is the side slot
     prompt_tokens: &[u32],
+    sys_end: usize, // token length of the leading system+tools block (0 if none)
     encoded_imgs: &[EncodedImage],
     params: &GenParams,
     cfg: &ServerConfig,
@@ -1332,11 +1618,109 @@ where
         && prompt_tokens[..cache.prompt_len] == cache.tokens[..cache.prompt_len]
         && (active_mtp == 0 || (cache.mtp_active && cache.prompt_mtp_kv_pos + 1 == cache.prompt_len));
 
+    let fill_prefill_embd = |dst_ptr: *mut std::ffi::c_void,
+                             tokens_dev: &crate::hip::DeviceBuf,
+                             range_start: usize,
+                             range_end: usize|
+     -> Result<(), String> {
+        let count = range_end - range_start;
+        let has_vis = prefill_tokens[range_start..range_end].iter().any(|t| t.is_none());
+        if !has_vis {
+            let toks_i32: Vec<i32> = prefill_tokens[range_start..range_end]
+                .iter()
+                .map(|t| t.unwrap() as i32)
+                .collect();
+            hip.upload_async(tokens_dev, &toks_i32)?;
+            launch_embed_tokens(hip, model, tokens_dev.ptr(), dst_ptr, count)?;
+        } else {
+            let mut idx = 0usize;
+            while idx < count {
+                if prefill_tokens[range_start + idx].is_some() {
+                    let run_start = idx;
+                    let mut run_toks = Vec::new();
+                    while idx < count {
+                        if let Some(t) = prefill_tokens[range_start + idx] {
+                            run_toks.push(t as i32);
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    hip.upload_async(tokens_dev, &run_toks)?;
+                    launch_embed_tokens(
+                        hip,
+                        model,
+                        tokens_dev.ptr(),
+                        unsafe { (dst_ptr as *mut u8).add(run_start * N_EMBD * 4) as *mut _ },
+                        run_toks.len(),
+                    )?;
+                } else {
+                    let run_start = idx;
+                    let (img_idx, vis_start) = prefill_vis_idx[range_start + idx];
+                    while idx < count
+                        && prefill_tokens[range_start + idx].is_none()
+                        && prefill_vis_idx[range_start + idx].0 == img_idx
+                        && prefill_vis_idx[range_start + idx].1 == vis_start + (idx - run_start)
+                    {
+                        idx += 1;
+                    }
+                    let n_vis = idx - run_start;
+                    hip.copy_d2d(
+                        unsafe { (dst_ptr as *mut u8).add(run_start * N_EMBD * 4) as *mut _ },
+                        encoded_imgs[img_idx].embd_gpu.ptr_at(vis_start * N_EMBD * 4),
+                        n_vis * N_EMBD * 4,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // Leading text tokens, the only part of a prompt that token IDs alone can identify.
+    let text_tokens = match prompt_tokens.iter().position(|&t| has_images && t == tok.image_pad_id) {
+        Some(p) => &prompt_tokens[..p],
+        None => prompt_tokens,
+    };
+    let live_len = if can_reuse_full {
+        cache.tokens.len()
+    } else if can_reuse_prompt {
+        cache.prompt_len
+    } else {
+        0
+    };
+    // A host-RAM checkpoint is used only when it reaches strictly deeper than the live GPU prefix.
+    let ram_hit = ram_cache.as_deref().and_then(|rc| {
+        rc.lookup(text_tokens, n_prefill)
+            .filter(|&i| rc.entries[i].tokens.len() > live_len)
+    });
+    let mut ram_restore: Option<(usize, f64)> = None;
+    let mut ram_save_ms = 0.0f64;
+
     let tp = Instant::now();
     let prefill_start: usize;
     let cached_count: usize;
 
-    if can_reuse_full {
+    if let Some(i) = ram_hit {
+        let entry = &mut ram_cache.as_deref_mut().unwrap().entries[i];
+        let p = entry.tokens.len();
+        prefill_start = p;
+        cached_count = p;
+        cache.clear();
+        hip.sync().map_err(|e| (500, e))?;
+        let tr = Instant::now();
+        state
+            .restore_host_ckpt(hip, &mut entry.blob, p)
+            .map_err(|e| (500, e))?;
+        ram_restore = Some((p, tr.elapsed().as_secs_f64() * 1000.0));
+        if active_mtp > 0 {
+            // Rebuild the last MTP KV rows, now that the token after the prefix is known
+            let (a, b) = (p + 1 - CKPT_MTP_ROWS, p + 1);
+            fill_prefill_embd(state.mtp_e.ptr(), &state.tokens_dev, a, b).map_err(|e| (500, e))?;
+            let h_ptr = state.h_nextn.ptr();
+            forward_mtp_step(hip, model, state, None, h_ptr, &prefill_positions[a..b], false, false)
+                .map_err(|e| (500, e))?;
+        }
+    } else if can_reuse_full {
         prefill_start = cache.tokens.len();
         cached_count = prefill_start;
         if active_mtp > 0 && cache.mtp_h_saved > 0 {
@@ -1411,69 +1795,36 @@ where
     }
 
     let max_batch = state.max_batch;
-    let fill_prefill_embd = |dst_ptr: *mut std::ffi::c_void,
-                             tokens_dev: &crate::hip::DeviceBuf,
-                             range_start: usize,
-                             range_end: usize|
-     -> Result<(), String> {
-        let count = range_end - range_start;
-        let has_vis = prefill_tokens[range_start..range_end].iter().any(|t| t.is_none());
-        if !has_vis {
-            let toks_i32: Vec<i32> = prefill_tokens[range_start..range_end]
-                .iter()
-                .map(|t| t.unwrap() as i32)
-                .collect();
-            hip.upload_async(tokens_dev, &toks_i32)?;
-            launch_embed_tokens(hip, model, tokens_dev.ptr(), dst_ptr, count)?;
-        } else {
-            let mut idx = 0usize;
-            while idx < count {
-                if prefill_tokens[range_start + idx].is_some() {
-                    let run_start = idx;
-                    let mut run_toks = Vec::new();
-                    while idx < count {
-                        if let Some(t) = prefill_tokens[range_start + idx] {
-                            run_toks.push(t as i32);
-                            idx += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    hip.upload_async(tokens_dev, &run_toks)?;
-                    launch_embed_tokens(
-                        hip,
-                        model,
-                        tokens_dev.ptr(),
-                        unsafe { (dst_ptr as *mut u8).add(run_start * N_EMBD * 4) as *mut _ },
-                        run_toks.len(),
-                    )?;
-                } else {
-                    let run_start = idx;
-                    let (img_idx, vis_start) = prefill_vis_idx[range_start + idx];
-                    while idx < count
-                        && prefill_tokens[range_start + idx].is_none()
-                        && prefill_vis_idx[range_start + idx].0 == img_idx
-                        && prefill_vis_idx[range_start + idx].1 == vis_start + (idx - run_start)
-                    {
-                        idx += 1;
-                    }
-                    let n_vis = idx - run_start;
-                    hip.copy_d2d(
-                        unsafe { (dst_ptr as *mut u8).add(run_start * N_EMBD * 4) as *mut _ },
-                        encoded_imgs[img_idx].embd_gpu.ptr_at(vis_start * N_EMBD * 4),
-                        n_vis * N_EMBD * 4,
-                    )?;
-                }
-            }
+    // Cold and RAM-restored prefills use aligned boundaries and no tiny chunks, so below 4096 tokens
+    // (where Split-KV starts) the result does not depend on where they were split or resumed.
+    // Continuations of the live GPU prefix have already been through the decode kernels, so their
+    // state is never checkpointed.
+    let canonical = prefill_start == 0 || ram_restore.is_some();
+    let splits = match ram_cache.as_deref_mut() {
+        Some(rc) => {
+            rc.touch_path(text_tokens);
+            let plan = if canonical {
+                rc.plan_splits(text_tokens, n_prefill, prefill_start, sys_end)
+            } else {
+                Vec::new()
+            };
+            rc.remember(text_tokens);
+            plan
         }
-        Ok(())
+        None => Vec::new(),
     };
 
-    // Prefill suffix [prefill_start .. n_prefill)
+    // Prefill suffix [prefill_start .. n_prefill), ending a chunk exactly on each checkpoint position
     let mut start = prefill_start;
     let mut last_chunk_len = 0usize;
     while start < n_prefill {
-        let end = (start + max_batch).min(n_prefill);
+        let next_split = splits.iter().copied().find(|&(p, _)| p > start);
+        let target = next_split.map_or(n_prefill, |(p, _)| p);
+        let mut end = (start + max_batch).min(target);
+        if canonical && end < target && target - end < CANONICAL_MIN_CHUNK {
+            end -= CANONICAL_MIN_CHUNK;
+        }
+        let ckpt_here = next_split.filter(|&(p, _)| p == end);
         let chunk_m = end - start;
         let is_last_chunk = end == n_prefill;
         last_chunk_len = chunk_m;
@@ -1508,6 +1859,11 @@ where
                 )
                 .map_err(|e| (500, e))?;
             }
+        }
+
+        if let (Some((p, why)), Some(rc)) = (ckpt_here, ram_cache.as_deref_mut()) {
+            let h_ptr = state.h_nextn.ptr_at((chunk_m - CKPT_MTP_ROWS) * N_EMBD * 4);
+            ram_save_ms += rc.save(hip, state, &prompt_tokens[..p], h_ptr, why).unwrap_or(0.0);
         }
 
         start = end;
@@ -2286,6 +2642,8 @@ where
         spec_accepted,
         spec_verify_calls,
         spec_lookup_rounds,
+        ram_restore,
+        ram_save_ms,
     })
 }
 
@@ -2304,6 +2662,7 @@ fn handle_chat_completions(
     vision: Option<&VisionEncoder>,
     state: &mut BonsaiState,
     cache: &mut PrefixCache,
+    ram_cache: &mut Option<RamPrefixCache>,
     short_slot: &mut Option<(BonsaiState, PrefixCache)>,
     cfg: &ServerConfig,
 ) -> Result<(), (u16, String)> {
@@ -2333,7 +2692,8 @@ fn handle_chat_completions(
     }
     let has_images = !encoded_imgs.is_empty();
 
-    let prompt_tokens = tok.encode(&rendered.prompt_text, true);
+    let (prompt_tokens, sys_end) =
+        encode_with_system_boundary(tok, &rendered.prompt_text, rendered.system_block_bytes);
     let extra_vis: usize = encoded_imgs
         .iter()
         .map(|img| img.n_vis_tokens.saturating_sub(1))
@@ -2422,11 +2782,11 @@ fn handle_chat_completions(
         }
     }
 
-    let (active_state, active_cache, log_kind) = if use_side_slot {
+    let (active_state, active_cache, active_ram, log_kind) = if use_side_slot {
         let (ss, sc) = short_slot.as_mut().unwrap();
-        (ss, sc, "chat:side")
+        (ss, sc, None, "chat:side") // the side slot never sees the host-RAM cache
     } else {
-        (state, cache, "chat")
+        (state, cache, ram_cache.as_mut(), "chat")
     };
 
     if !req.stream {
@@ -2437,7 +2797,9 @@ fn handle_chat_completions(
             tok,
             active_state,
             active_cache,
+            active_ram,
             &prompt_tokens,
+            sys_end,
             &encoded_imgs,
             &params,
             cfg,
@@ -2597,7 +2959,9 @@ fn handle_chat_completions(
         tok,
         active_state,
         active_cache,
+        active_ram,
         &prompt_tokens,
+        sys_end,
         &encoded_imgs,
         &params,
         cfg,
@@ -2831,6 +3195,7 @@ fn handle_completions(
     tok: &Tokenizer,
     state: &mut BonsaiState,
     cache: &mut PrefixCache,
+    ram_cache: &mut Option<RamPrefixCache>,
     cfg: &ServerConfig,
 ) -> Result<(), (u16, String)> {
     let req: CompletionsReq = serde_json::from_slice(body)
@@ -2840,7 +3205,8 @@ fn handle_completions(
         PromptParam::Single(s) => s,
         PromptParam::List(mut v) => v.drain(..).next().unwrap_or_default(),
     };
-    let prompt_tokens = tok.encode(&prompt_str, true);
+    let (prompt_tokens, sys_end) =
+        encode_with_system_boundary(tok, &prompt_str, raw_system_block_bytes(&prompt_str));
     if prompt_tokens.is_empty() {
         return Err((400, "Prompt tokenized to 0 tokens".to_string()));
     }
@@ -2876,7 +3242,9 @@ fn handle_completions(
             tok,
             state,
             cache,
+            ram_cache.as_mut(),
             &prompt_tokens,
+            sys_end,
             &[],
             &params,
             cfg,
@@ -2915,7 +3283,9 @@ fn handle_completions(
         tok,
         state,
         cache,
+        ram_cache.as_mut(),
         &prompt_tokens,
+        sys_end,
         &[],
         &params,
         cfg,
@@ -3039,8 +3409,15 @@ fn log_request(
     } else {
         String::new()
     };
+    let mut ram_info = String::new();
+    if let Some((toks, ms)) = stats.ram_restore {
+        ram_info.push_str(&format!(" | ram_restore={toks} tok in {ms:.1}ms H2D"));
+    }
+    if stats.ram_save_ms > 0.0 {
+        ram_info.push_str(&format!(" | ram_save={:.1}ms", stats.ram_save_ms));
+    }
     eprintln!(
-        "[server/{kind}{}] prompt={} (cached={}, new={} in {:.1}ms / {:.1} tok/s) | gen={} in {:.2}s ({:.2} tok/s){}{} | finish={}{}",
+        "[server/{kind}{}] prompt={} (cached={}, new={} in {:.1}ms / {:.1} tok/s) | gen={} in {:.2}s ({:.2} tok/s){}{}{} | finish={}{}",
         if stream { ":sse" } else { "" },
         stats.prompt_tokens,
         stats.cached_tokens,
@@ -3051,8 +3428,311 @@ fn log_request(
         stats.decode_ms / 1000.0,
         tg_tps,
         spec_info,
+        ram_info,
         tools_info,
         finish_reason,
         tc_info
     );
+}
+
+// ============================================================================
+// Self-Test: Host-RAM Checkpoint Round Trips (`--self-test`)
+// ============================================================================
+
+/// FIPS 180-4 SHA-256, first 12 hex digits (same format as `bench_spec.py`).
+fn sha256_12(data: &[u8]) -> String {
+    // K and H0 are the fractional bits of the cube / square roots of the first primes.
+    let primes: Vec<u128> = (2u128..312).filter(|n| (2..*n).all(|d| n % d != 0)).collect();
+    let root_frac = |p: u128, pow: u32| -> u32 {
+        // floor(p^(1/pow) * 2^32) by binary search, keeping the low 32 bits
+        let target = p << (32 * pow);
+        let (mut lo, mut hi) = (0u128, 1u128 << 37);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if mid.pow(pow) <= target { lo = mid } else { hi = mid }
+        }
+        lo as u32
+    };
+    let k: Vec<u32> = primes[..64].iter().map(|&p| root_frac(p, 3)).collect();
+    let mut h: Vec<u32> = primes[..8].iter().map(|&p| root_frac(p, 2)).collect();
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w: Vec<u32> = block
+            .chunks(4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        for i in 16..64 {
+            let (a, b) = (w[i - 15], w[i - 2]);
+            let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
+            let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
+            w.push(w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1));
+        }
+        let mut v = h.clone();
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(k[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            v.rotate_right(1);
+            v[4] = v[4].wrapping_add(t1);
+            v[0] = t1.wrapping_add(s0).wrapping_add(maj);
+        }
+        for (hi, vi) in h.iter_mut().zip(&v) {
+            *hi = hi.wrapping_add(*vi);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect::<String>()[..12].to_string()
+}
+
+struct SelfTestRig<'a> {
+    hip: &'a HipContext,
+    model: BonsaiModel,
+    tok: Tokenizer,
+    state: BonsaiState,
+    cache: PrefixCache,
+    cfg: ServerConfig,
+}
+
+/// Final-prompt-token logits, greedy text hash, and the stats of the logits run.
+struct Probe {
+    logits: Vec<u32>,
+    sha: String,
+    stats: GenStats,
+}
+
+impl SelfTestRig<'_> {
+    fn generate(
+        &mut self,
+        ram: Option<&mut RamPrefixCache>,
+        prompt: &(Vec<u32>, usize),
+        max_tokens: usize,
+    ) -> Result<(String, GenStats), String> {
+        let params = GenParams {
+            max_tokens,
+            temperature: 0.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.05,
+            presence_penalty: 0.0,
+            seed: 42,
+            stops: Vec::new(),
+        };
+        self.cache.clear(); // drop the live GPU prefix, as another session would
+        let mut text = String::new();
+        let stats = run_generation(
+            self.hip, &self.model, &self.tok, &mut self.state, &mut self.cache, ram,
+            &prompt.0, prompt.1, &[], &params, &self.cfg,
+            |piece| {
+                text.push_str(piece);
+                true
+            },
+        )
+        .map_err(|(_, e)| e)?;
+        Ok((text, stats))
+    }
+
+    fn probe(&mut self, mut ram: Option<&mut RamPrefixCache>, prompt: &(Vec<u32>, usize)) -> Result<Probe, String> {
+        let (_, stats) = self.generate(ram.as_deref_mut(), prompt, 0)?;
+        let mut logits = vec![0u32; N_VOCAB];
+        self.hip.download(&mut logits, &self.state.logits)?;
+        let (text, _) = self.generate(ram, prompt, 64)?;
+        Ok(Probe { logits, sha: sha256_12(text.as_bytes()), stats })
+    }
+
+    fn prompt(&self, system: &str, tools: &[Value], user: &str) -> Result<(Vec<u32>, usize), String> {
+        let msgs: Vec<ChatMessage> = serde_json::from_value(json!([
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ]))
+        .map_err(|e| e.to_string())?;
+        let r = render_qwen35_chat(&msgs, Some(tools), false, None)?;
+        let enc = encode_with_system_boundary(&self.tok, &r.prompt_text, r.system_block_bytes);
+        if enc.0 != self.tok.encode(&r.prompt_text, true) {
+            return Err("system boundary changed the tokenization".to_string());
+        }
+        Ok(enc)
+    }
+}
+
+fn check_probe(label: &str, got: &Probe, want: &Probe) -> Result<(), String> {
+    let diff = got.logits.iter().zip(&want.logits).filter(|(a, b)| a != b).count();
+    println!(
+        "    {label}: logits {} ({diff}/{N_VOCAB} differ), greedy sha {} vs {} | cached={} prefill={:.0} ms, H2D={:.1} ms",
+        if diff == 0 { "BIT-IDENTICAL" } else { "DIFFER" },
+        got.sha,
+        want.sha,
+        got.stats.cached_tokens,
+        got.stats.prefill_ms,
+        got.stats.ram_restore.map_or(0.0, |r| r.1)
+    );
+    if diff != 0 || got.sha != want.sha {
+        return Err(format!("[self-test] FAILED: {label} is not identical"));
+    }
+    Ok(())
+}
+
+fn ensure(ok: bool, what: &str) -> Result<(), String> {
+    if ok { Ok(()) } else { Err(format!("[self-test] FAILED: {what}")) }
+}
+
+pub fn self_test_ram_prefix_cache(
+    hip: &HipContext,
+    model_path: &str,
+    weight_pack: crate::repack::WeightPack,
+) -> Result<(), String> {
+    println!("[self-test] Host-RAM prefix checkpoints (real model: {model_path})...");
+    ensure(sha256_12(b"abc") == "ba7816bf8f01", "SHA-256 test vector")?;
+    let gguf = crate::gguf::GgufFile::open(model_path)?;
+    let tok = Tokenizer::from_gguf(&gguf)?;
+    let model = BonsaiModel::load(hip, &gguf, true, weight_pack)?;
+    let state = BonsaiState::new(hip, 16384, 480, true, true, true, true)?;
+    let cfg = ServerConfig {
+        bind_addr: String::new(),
+        ctx_len: 16384,
+        default_max_tokens: 64,
+        default_temp: 0.0,
+        default_top_k: 20,
+        default_top_p: 0.95,
+        default_min_p: 0.05,
+        default_presence_penalty: 0.0,
+        default_seed: 42,
+        mtp_draft: 3,
+        max_verify_m: 6,
+        lookup_draft: 0,
+        use_graph: true,
+        fp32_ssm: true,
+        default_thinking: false,
+        max_pixels: 768 * 768,
+        ram_prefix_cache_mb: 4096,
+    };
+    let mut rig = SelfTestRig { hip, model, tok, state, cache: PrefixCache::empty(), cfg };
+    let mut ram = RamPrefixCache::new(4096).unwrap();
+
+    let tools: Vec<Value> = (0..24)
+        .map(|i| {
+            json!({"type": "function", "function": {
+                "name": format!("srv{}_action_{i:02}", i % 5),
+                "description": format!("Performs action {i} on the remote workspace and returns a structured report of every change."),
+                "parameters": {"type": "object", "required": ["path"], "properties": {
+                    "path": {"type": "string", "description": "Absolute path of the target"},
+                    "limit": {"type": "integer", "description": format!("Maximum results, at most {}", 10 * (i + 1))}
+                }}
+            }})
+        })
+        .collect();
+    let reversed: Vec<Value> = tools.iter().rev().cloned().collect();
+    let rules = |n: usize, what: &str| -> String {
+        (0..n)
+            .map(|i| format!("Rule {i}: when handling {what} item {}, verify the inputs, log the outcome, and stay concise.\n", i * 7 % 31))
+            .collect()
+    };
+
+    // Warm graphs so that VRAM is compared at steady state.
+    let warmup = rig.prompt("You are helpful.", &[], "Count to twenty.")?;
+    rig.generate(None, &warmup, 64)?;
+    let (free_before, _) = hip.mem_info()?;
+
+    println!("  Case 1: system+tools prefix");
+    let sys = format!("You are a coding agent.\n{}", rules(70, "code"));
+    let q1 = rig.prompt(&sys, &tools, "List the tools you would use to rename a file.")?;
+    let q2 = rig.prompt(&sys, &reversed, "Describe how you would audit the workspace.")?;
+    ensure(q1.0[..q1.1] == q2.0[..q2.1], "reordered tools must give identical leading tokens")?;
+    println!("    prompt={} tokens, system+tools block={}", q1.0.len(), q1.1);
+    let cold1 = rig.probe(None, &q1)?;
+    let cold2 = rig.probe(None, &q2)?;
+    let first = rig.probe(Some(&mut ram), &q1)?;
+    ensure(ram.entries.len() == 1 && ram.entries[0].tokens.len() == q1.1 / CKPT_ALIGN * CKPT_ALIGN, "one checkpoint at the block end")?;
+    check_probe("cold run that saves the checkpoint", &first, &cold1)?;
+    let warm = rig.probe(Some(&mut ram), &q2)?;
+    ensure(warm.stats.cached_tokens == q2.1 / CKPT_ALIGN * CKPT_ALIGN, "restore at the system+tools boundary")?;
+    check_probe("restored from host RAM (tools reordered, new question)", &warm, &cold2)?;
+
+    println!("  Case 2: tool-free system prefix");
+    let sys = format!("You are a background memory curator.\n{}", rules(60, "memory"));
+    let q1 = rig.prompt(&sys, &[], "Which memories should be merged?")?;
+    let q2 = rig.prompt(&sys, &[], "Summarize your review policy.")?;
+    println!("    prompt={} tokens, system block={}", q1.0.len(), q1.1);
+    let cold1 = rig.probe(None, &q1)?;
+    let cold2 = rig.probe(None, &q2)?;
+    let first = rig.probe(Some(&mut ram), &q1)?;
+    check_probe("cold run that saves the checkpoint", &first, &cold1)?;
+    let warm = rig.probe(Some(&mut ram), &q2)?;
+    ensure(warm.stats.cached_tokens == q2.1 / CKPT_ALIGN * CKPT_ALIGN, "restore at the system boundary")?;
+    check_probe("restored from host RAM", &warm, &cold2)?;
+
+    println!("  Case 3: split-prefill fork point (system prompt tail mutates)");
+    let stable = format!("You are Hermes, a persistent agent.\n{}", rules(70, "session"));
+    let session = |n: usize| format!("{stable}\n# MEMORY.md\nSession {n}: {}", rules(5 + n, ["blue", "green", "amber"][n]));
+    let s0 = rig.prompt(&session(0), &[], "What do you remember?")?;
+    let s1 = rig.prompt(&session(1), &[], "What do you remember?")?;
+    let s2 = rig.prompt(&session(2), &[], "What do you remember?")?;
+    let cold1 = rig.probe(None, &s1)?;
+    let cold2 = rig.probe(None, &s2)?;
+    rig.generate(Some(&mut ram), &s0, 0)?;
+    let fork = common_prefix_len(&s0.0, &s1.0);
+    let split = rig.probe(Some(&mut ram), &s1)?;
+    println!("    prompt={} tokens, diverges at {fork}", s1.0.len());
+    let fork = fork / CKPT_ALIGN * CKPT_ALIGN;
+    ensure(split.stats.cached_tokens == 0, "second session is a cold split prefill")?;
+    ensure(ram.entries.iter().any(|e| e.tokens[..] == s1.0[..fork]), "fork checkpoint at the divergence")?;
+    check_probe("cold run split at the fork point", &split, &cold1)?;
+    let warm = rig.probe(Some(&mut ram), &s2)?;
+    ensure(warm.stats.cached_tokens == fork, "restore at the fork point")?;
+    check_probe("restored from the fork checkpoint", &warm, &cold2)?;
+
+    println!("  Case 4: deep prefix (past 4096 tokens, Split-KV active)");
+    let deep = rig.prompt(&format!("You are an archivist.\n{}", rules(185, "archive")), &[], "What do you archive first?")?;
+    let deep_ckpt = deep.1 / CKPT_ALIGN * CKPT_ALIGN;
+    ensure(deep_ckpt > 4096, "deep case must reach Split-KV depth")?;
+    println!("    prompt={} tokens, system block={}", deep.0.len(), deep.1);
+    rig.generate(None, &deep, 0)?;
+    let mut unsplit = vec![0u32; N_VOCAB];
+    hip.download(&mut unsplit, &rig.state.logits)?;
+    let saving = rig.probe(Some(&mut ram), &deep)?;
+    ensure(saving.stats.cached_tokens == 0, "first deep run is cold")?;
+    let warm = rig.probe(Some(&mut ram), &deep)?;
+    ensure(warm.stats.cached_tokens == deep_ckpt, "restore at the deep boundary")?;
+    check_probe("restored vs the cold run that saved it", &warm, &saving)?;
+    let drift = |a: &[u32], b: &[u32]| {
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| (f32::from_bits(x) - f32::from_bits(y)).abs())
+            .fold(0.0f32, f32::max)
+    };
+    println!("    vs unsplit cold (informational): max |logit difference| = {:.2e}", drift(&warm.logits, &unsplit));
+
+    println!("  Blob round trip, LRU bounds, VRAM");
+    for e in ram.entries.iter_mut() {
+        let n = e.tokens.len();
+        rig.state.restore_host_ckpt(hip, &mut e.blob, n)?;
+        let again = rig.state.save_host_ckpt(hip, rig.state.h_nextn.ptr())?;
+        ensure(again.as_slice::<u8>(again.bytes) == e.blob.as_slice::<u8>(e.blob.bytes), "blob byte equality")?;
+    }
+    let mut small = RamPrefixCache::new(340).unwrap(); // room for two ~160 MB checkpoints
+    for i in 0..3usize {
+        let sys = format!("Persona {i}. {}", rules(12, "lru"));
+        let q = rig.prompt(&sys, &[], "Hi")?;
+        rig.generate(Some(&mut small), &q, 0)?;
+        ensure(small.used <= small.budget, "LRU stays within budget")?;
+    }
+    ensure(small.entries.len() == 2, "LRU evicts the oldest checkpoint")?;
+    let total: usize = small.entries.iter().map(RamCheckpoint::bytes).sum();
+    ensure(total == small.used, "LRU byte accounting")?;
+    let (free_after, _) = hip.mem_info()?;
+    println!(
+        "    {} blobs byte-identical | LRU bounded | VRAM free {:.3} -> {:.3} GB with {:.0} MB of checkpoints held",
+        ram.entries.len(),
+        free_before as f64 / 1e9,
+        free_after as f64 / 1e9,
+        (ram.used + small.used) as f64 / MIB
+    );
+    ensure(free_after >= free_before, "checkpoints must not consume VRAM")?;
+    println!("[self-test] ALL HOST-RAM CHECKPOINT TESTS PASSED!");
+    Ok(())
 }

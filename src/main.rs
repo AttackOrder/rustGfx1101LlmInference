@@ -60,6 +60,7 @@ struct CliArgs {
     ctx_len_set: bool,
     max_tokens_set: bool,
     weight_pack: WeightPack,
+    ram_prefix_cache_mb: usize,
 }
 
 fn parse_args() -> CliArgs {
@@ -93,6 +94,7 @@ fn parse_args() -> CliArgs {
         ctx_len_set: false,
         max_tokens_set: false,
         weight_pack: WeightPack::Ptq1_0,
+        ram_prefix_cache_mb: 4096,
     };
 
     let args: Vec<String> = std::env::args().collect();
@@ -180,6 +182,10 @@ fn parse_args() -> CliArgs {
                     .parse::<usize>()
                     .expect("invalid --max-verify-m")
                     .clamp(4, MAX_MTP_DRAFT + 1);
+            }
+            "--ram-prefix-cache-mb" => {
+                i += 1;
+                cfg.ram_prefix_cache_mb = args[i].parse().expect("invalid --ram-prefix-cache-mb");
             }
             "--seed" => {
                 i += 1;
@@ -299,6 +305,7 @@ fn parse_args() -> CliArgs {
                      \t--serve [HOST:PORT]      Start OpenAI-compatible HTTP server (default mode: 127.0.0.1:8080)\n\
                      \t--host <ADDR>            HTTP server bind host (implies --serve)\n\
                      \t--port <PORT>            HTTP server bind port (implies --serve)\n\
+                     \t--ram-prefix-cache-mb <N> Host-RAM system+tools prefix checkpoint cache in MB (default: 4096, 0 = off)\n\
                      \t--self-test              Run GPU kernel math verification tests\n\
                      \t--profile                Microbenchmark PQ2_0/BF16 kernels on gfx1101\n\
                      \t--bench                  Print detailed prefill/decode/MTP timings (CLI mode)"
@@ -1916,7 +1923,7 @@ fn main() -> Result<(), String> {
 
     if args.self_test {
         run_self_test(&hip)?;
-        return Ok(());
+        return server::self_test_ram_prefix_cache(&hip, &args.model_path, args.weight_pack);
     }
     if args.profile {
         run_profile(&hip)?;
@@ -2039,6 +2046,7 @@ fn main() -> Result<(), String> {
             fp32_ssm: args.fp32_ssm,
             default_thinking: args.enable_thinking,
             max_pixels: args.max_pixels,
+            ram_prefix_cache_mb: args.ram_prefix_cache_mb,
         };
         return server::run_server(hip, model, tok, vision, srv_cfg);
     }

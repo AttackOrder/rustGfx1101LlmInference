@@ -30,6 +30,14 @@ pub const FULL_ATTN_INTERVAL: usize = 4;
 pub const RMS_EPS: f32 = 1e-6;
 pub const MAX_MTP_DRAFT: usize = 6; // max verify batch = 1 + MAX_MTP_DRAFT = 7
 pub const TOPK_GPU: usize = 32;
+/// Grid for host-RAM checkpoint positions. Measured: splitting a prefill at a multiple of 8 leaves
+/// GDN state, KV and logits bit-identical to an unsplit prefill, while any other position drifts in
+/// the low-order bits. This holds below 4096 tokens; deeper, Split-KV prefill picks its split count
+/// from the chunk size, so where a prefill was split does show in the low-order bits.
+pub const CKPT_ALIGN: usize = 8;
+/// Trunk hidden rows stored per checkpoint: the smallest MTP catch-up batch that runs on the same
+/// `q4_0_gemm_wmma` kernel as full prefill chunks (`m > 16`), so MTP KV is reproduced exactly too.
+pub const CKPT_MTP_ROWS: usize = 17;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1070,6 +1078,141 @@ impl BonsaiState {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    #[inline]
+    fn has_mtp_kv(&self) -> bool {
+        self.mtp_k_cache.bytes > 16
+    }
+
+    /// Host-RAM bytes needed to checkpoint the active state of a `prefix_len`-token prefix.
+    pub fn host_ckpt_bytes(&self, prefix_len: usize) -> usize {
+        self.host_ckpt_segments(prefix_len, self.h_nextn.ptr())
+            .iter()
+            .map(|s| s.1)
+            .sum()
+    }
+
+    /// `(device_ptr, bytes)` of every active state slice of prefix `[0..prefix_len)`, in blob order:
+    /// 48L GDN conv + SSM (+ FP16 row scales), the 17 Q8_0 KV layers, then `CKPT_MTP_ROWS` hidden rows.
+    /// KV is head-major (`h * kv_stride + pos`), so each buffer contributes one slice per KV head.
+    /// MTP KV stops `CKPT_MTP_ROWS` short: its last row also depends on the token AFTER the prefix,
+    /// so the tail is recomputed from the saved hidden rows once that token is known.
+    fn host_ckpt_segments(&self, prefix_len: usize, h_rows: *mut c_void) -> Vec<(*mut c_void, usize)> {
+        let conv_bytes = SSM_CONV_DIM * (SSM_CONV_K - 1) * 4;
+        let ssm_bytes = SSM_DT_RANK * SSM_STATE_SIZE * SSM_STATE_SIZE * if self.fp32_ssm { 4 } else { 2 };
+        let ssm_scale_bytes = SSM_DT_RANK * SSM_STATE_SIZE * 4;
+        let mut segs = Vec::with_capacity(48 * 3 + 1 + 17 * 4 * N_HEAD_KV);
+        for i in 0..48 {
+            segs.push((self.gdn_conv_states[i].ptr(), conv_bytes));
+            segs.push((self.active_ssm_ptr(i), ssm_bytes));
+            if !self.fp32_ssm {
+                segs.push((self.active_ssm_scales_ptr(i), ssm_scale_bytes));
+            }
+        }
+        let mut push_kv = |buf: &DeviceBuf, bytes_per_pos: usize, rows: usize| {
+            for h in 0..N_HEAD_KV {
+                if rows > 0 {
+                    segs.push((buf.ptr_at(h * self.kv_stride * bytes_per_pos), rows * bytes_per_pos));
+                }
+            }
+        };
+        let (q8, sc) = (HEAD_DIM, (HEAD_DIM / 32) * 2);
+        for l in 0..self.k_caches.len() {
+            push_kv(&self.k_caches[l], q8, prefix_len);
+            push_kv(&self.k_scales[l], sc, prefix_len);
+            push_kv(&self.v_caches[l], q8, prefix_len);
+            push_kv(&self.v_scales[l], sc, prefix_len);
+        }
+        if self.has_mtp_kv() {
+            let rows = prefix_len - CKPT_MTP_ROWS;
+            push_kv(&self.mtp_k_cache, q8, rows);
+            push_kv(&self.mtp_k_scale, sc, rows);
+            push_kv(&self.mtp_v_cache, q8, rows);
+            push_kv(&self.mtp_v_scale, sc, rows);
+            segs.push((h_rows, CKPT_MTP_ROWS * N_EMBD * 4));
+        }
+        segs
+    }
+
+    /// Move `segs` between VRAM and a packed pinned host blob. Slices are gathered/scattered with
+    /// D2D copies through `ffn_gate_up` (scratch that is idle between forward passes, as already
+    /// reused by Split-KV prefill), so the PCIe side is a few large DMAs and NO VRAM is allocated.
+    fn transfer_host_ckpt(
+        &self,
+        hip: &HipContext,
+        segs: &[(*mut c_void, usize)],
+        blob: &mut PinnedBuf,
+        save: bool,
+    ) -> Result<(), String> {
+        let total: usize = segs.iter().map(|s| s.1).sum();
+        let cap = self.ffn_gate_up.bytes & !255;
+        let host = blob.as_mut_slice::<u8>(total);
+        let (mut seg_i, mut seg_off, mut done) = (0usize, 0usize, 0usize);
+        while done < total {
+            // Pack the next window of slices into the staging buffer.
+            let mut used = 0usize;
+            let mut copies: Vec<(usize, *mut c_void, usize)> = Vec::new();
+            while seg_i < segs.len() && used < cap {
+                let (base, bytes) = segs[seg_i];
+                let n = (bytes - seg_off).min(cap - used);
+                let p = unsafe { (base as *mut u8).add(seg_off) as *mut c_void };
+                copies.push((used, p, n));
+                used += n;
+                seg_off += n;
+                if seg_off == bytes {
+                    seg_i += 1;
+                    seg_off = 0;
+                }
+            }
+            let window = &mut host[done..done + used];
+            if save {
+                for &(off, p, n) in &copies {
+                    hip.copy_d2d(self.ffn_gate_up.ptr_at(off), p, n)?;
+                }
+                hip.download_async(window, &self.ffn_gate_up)?;
+            } else {
+                hip.upload_async(&self.ffn_gate_up, window)?;
+                for &(off, p, n) in &copies {
+                    hip.copy_d2d(p, self.ffn_gate_up.ptr_at(off), n)?;
+                }
+            }
+            done += used;
+        }
+        hip.sync()
+    }
+
+    /// Snapshot the active prefix `[0..kv_pos)` into pinned host RAM. `h_rows` points at the trunk
+    /// `h_nextn` rows of the last `CKPT_MTP_ROWS` prefix tokens.
+    pub fn save_host_ckpt(&self, hip: &HipContext, h_rows: *mut c_void) -> Result<PinnedBuf, String> {
+        if self.kv_pos <= CKPT_MTP_ROWS
+            || (self.has_mtp_kv() && self.mtp_kv_pos + CKPT_MTP_ROWS < self.kv_pos)
+        {
+            return Err(format!(
+                "host checkpoint: trunk KV at {}, MTP KV at {}",
+                self.kv_pos, self.mtp_kv_pos
+            ));
+        }
+        let segs = self.host_ckpt_segments(self.kv_pos, h_rows);
+        let mut blob = hip.alloc_pinned(segs.iter().map(|s| s.1).sum())?;
+        self.transfer_host_ckpt(hip, &segs, &mut blob, true)?;
+        Ok(blob)
+    }
+
+    /// Restore a `save_host_ckpt` blob. The saved hidden rows land in `h_nextn[0..CKPT_MTP_ROWS]`; the
+    /// caller must then run the MTP catch-up over them, using the token that follows the prefix.
+    pub fn restore_host_ckpt(
+        &mut self,
+        hip: &HipContext,
+        blob: &mut PinnedBuf,
+        prefix_len: usize,
+    ) -> Result<(), String> {
+        self.gdn_parity = 0;
+        let segs = self.host_ckpt_segments(prefix_len, self.h_nextn.ptr());
+        self.transfer_host_ckpt(hip, &segs, blob, false)?;
+        self.kv_pos = prefix_len;
+        self.mtp_kv_pos = if self.has_mtp_kv() { prefix_len - CKPT_MTP_ROWS } else { 0 };
         Ok(())
     }
 
