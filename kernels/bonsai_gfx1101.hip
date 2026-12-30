@@ -912,34 +912,120 @@ static __device__ __forceinline__ f16x16_t h2x8_to_f16x16(
 
 // (Old L1-x 4-wave M=1 PTQ1_0 GEMV replaced by faster 8-wave SMEM-x + LDS-LUT ptq1_0_gemv_m1 below)
 
-template <int M_CONST>
+static __device__ __forceinline__ uint64_t uniform_ptr64(const void* p) {
+    const uint32_t lo = (uint32_t)__builtin_amdgcn_readfirstlane((int)((uint64_t)p & 0xFFFFFFFFull));
+    const uint32_t hi = (uint32_t)__builtin_amdgcn_readfirstlane((int)((uint64_t)p >> 32));
+    return (uint64_t)lo | ((uint64_t)hi << 32);
+}
+
+template <int BYTE_OFF>
+static __device__ __forceinline__ void smem_load_all_5(
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t b0, uint64_t b1,
+    uint4& ra0, uint4& ra1, uint4& ra2, uint4& rb0, uint4& rb1
+) {
+    asm volatile(
+        "s_load_b128 %0, %5, %10\n\t"
+        "s_load_b128 %1, %6, %10\n\t"
+        "s_load_b128 %2, %7, %10\n\t"
+        "s_load_b128 %3, %8, %10\n\t"
+        "s_load_b128 %4, %9, %10\n\t"
+        "s_waitcnt lgkmcnt(0)"
+        : "=&s"(ra0), "=&s"(ra1), "=&s"(ra2), "=&s"(rb0), "=&s"(rb1)
+        : "s"(a0), "s"(a1), "s"(a2), "s"(b0), "s"(b1), "i"(BYTE_OFF)
+        : "memory"
+    );
+}
+
+template <int BYTE_OFF>
+static __device__ __forceinline__ void smem_load_all_6(
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t b0, uint64_t b1, uint64_t b2,
+    uint4& ra0, uint4& ra1, uint4& ra2, uint4& rb0, uint4& rb1, uint4& rb2
+) {
+    asm volatile(
+        "s_load_b128 %0, %6, %12\n\t"
+        "s_load_b128 %1, %7, %12\n\t"
+        "s_load_b128 %2, %8, %12\n\t"
+        "s_load_b128 %3, %9, %12\n\t"
+        "s_load_b128 %4, %10, %12\n\t"
+        "s_load_b128 %5, %11, %12\n\t"
+        "s_waitcnt lgkmcnt(0)"
+        : "=&s"(ra0), "=&s"(ra1), "=&s"(ra2), "=&s"(rb0), "=&s"(rb1), "=&s"(rb2)
+        : "s"(a0), "s"(a1), "s"(a2), "s"(b0), "s"(b1), "s"(b2), "i"(BYTE_OFF)
+        : "memory"
+    );
+}
+
+template <int BYTE_OFF>
+static __device__ __forceinline__ void smem_load_all_7(
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t b0, uint64_t b1, uint64_t b2,
+    uint4& ra0, uint4& ra1, uint4& ra2, uint4& ra3, uint4& rb0, uint4& rb1, uint4& rb2
+) {
+    asm volatile(
+        "s_load_b128 %0, %7, %14\n\t"
+        "s_load_b128 %1, %8, %14\n\t"
+        "s_load_b128 %2, %9, %14\n\t"
+        "s_load_b128 %3, %10, %14\n\t"
+        "s_load_b128 %4, %11, %14\n\t"
+        "s_load_b128 %5, %12, %14\n\t"
+        "s_load_b128 %6, %13, %14\n\t"
+        "s_waitcnt lgkmcnt(0)"
+        : "=&s"(ra0), "=&s"(ra1), "=&s"(ra2), "=&s"(ra3), "=&s"(rb0), "=&s"(rb1), "=&s"(rb2)
+        : "s"(a0), "s"(a1), "s"(a2), "s"(a3), "s"(b0), "s"(b1), "s"(b2), "i"(BYTE_OFF)
+        : "memory"
+    );
+}
+
+template <int M_CONST, bool FORCE_SPLIT_SMEM = false, int U4_IDX = 0>
 static __device__ __forceinline__ void ptq1_dot_u4_smem(
     __half2 h0, __half2 h1, __half2 h2, __half2 h3,
     const __half2* __restrict__ x,
     int x_stride,
     int x_blk_off,
-    int u4_idx,
+    const uint64_t xp[M_CONST],
     float acc[M_CONST]
 ) {
-    uint4 xv[M_CONST];
-    #pragma unroll
-    for (int m = 0; m < M_CONST; ++m) {
-        xv[m] = reinterpret_cast<const uint4*>(x + (size_t)m * x_stride + x_blk_off)[u4_idx];
+    if constexpr (M_CONST >= 6 || FORCE_SPLIT_SMEM) {
+        // Explicit coalesced SMEM s_load_b128 burst with hoisted uniform 64-bit base pointers xp[0..M-1]:
+        //   - Single s_waitcnt lgkmcnt(0) per u4 (safe under RDNA3 out-of-order SMEM returns),
+        //     zero address recomputation inside the 16 u4 steps, zero VMEM demotion, SGPR <= 70, VGPR <= 40!
+        constexpr int BOFF = U4_IDX * 16;
+        uint4 xv[M_CONST];
+        if constexpr (M_CONST == 5) {
+            smem_load_all_5<BOFF>(xp[0], xp[1], xp[2], xp[3], xp[4], xv[0], xv[1], xv[2], xv[3], xv[4]);
+        } else if constexpr (M_CONST == 6) {
+            smem_load_all_6<BOFF>(xp[0], xp[1], xp[2], xp[3], xp[4], xp[5], xv[0], xv[1], xv[2], xv[3], xv[4], xv[5]);
+        } else {
+            smem_load_all_7<BOFF>(xp[0], xp[1], xp[2], xp[3], xp[4], xp[5], xp[6], xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6]);
+        }
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h0, u32_to_h2(xv[m].x), acc[m]);
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h1, u32_to_h2(xv[m].y), acc[m]);
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h2, u32_to_h2(xv[m].z), acc[m]);
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h3, u32_to_h2(xv[m].w), acc[m]);
+    } else {
+        uint4 xv[M_CONST];
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) {
+            xv[m] = reinterpret_cast<const uint4*>(x + (size_t)m * x_stride + x_blk_off)[U4_IDX];
+        }
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h0, u32_to_h2(xv[m].x), acc[m]);
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h1, u32_to_h2(xv[m].y), acc[m]);
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h2, u32_to_h2(xv[m].z), acc[m]);
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h3, u32_to_h2(xv[m].w), acc[m]);
     }
-    #pragma unroll
-    for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h0, u32_to_h2(xv[m].x), acc[m]);
-    #pragma unroll
-    for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h1, u32_to_h2(xv[m].y), acc[m]);
-    #pragma unroll
-    for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h2, u32_to_h2(xv[m].z), acc[m]);
-    #pragma unroll
-    for (int m = 0; m < M_CONST; ++m) acc[m] = fdot2_h2(h3, u32_to_h2(xv[m].w), acc[m]);
 }
 
-// Wave-Uniform SMEM-x Dot for PTQ1_0 M = 1..5:
+// Wave-Uniform SMEM-x Dot for PTQ1_0 M = 1..7:
 //   - 16 exact 16B-aligned uint4 s_load_b128s per M (3 groups x 5 uint4 + 1 tail uint4)
 //   - Interleaved 2-chain zero-bias SWAR unpack (0 v_pk_add_f16, 0 LDS bank conflicts, 0 VMEM demotion)
-template <int M_CONST>
+template <int M_CONST, bool FORCE_SPLIT_SMEM = false>
 static __device__ __forceinline__ void dot_ptq1_smem_x_m(
     uint4 w0,
     uint2 w1,
@@ -954,31 +1040,36 @@ static __device__ __forceinline__ void dot_ptq1_smem_x_m(
     #pragma unroll
     for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
 
-    const uint32_t wa_arr[3] = { w0.x, w0.z, w1.x };
-    const uint32_t wb_arr[3] = { w0.y, w0.w, w1.y };
+    uint64_t xp[M_CONST];
+    if constexpr (M_CONST >= 6 || FORCE_SPLIT_SMEM) {
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) {
+            xp[m] = uniform_ptr64(x + (size_t)m * x_stride + x_blk_off);
+        }
+    }
 
-    #pragma unroll
-    for (int g = 0; g < 3; ++g) {
-        const uint32_t wa = wa_arr[g];
-        const uint32_t wb = wb_arr[g];
-        const int u4_base = g * 5;
-
+    auto run_group = [&]<int G>(uint32_t wa, uint32_t wb) {
+        constexpr int U = G * 5;
         __half2 a0, a1, a2, a3, a4, a5, a6, a7, a8, a9;
         ptq1_swar_unpack10_h2(wa, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
-        ptq1_dot_u4_smem<M_CONST>(a0, a1, a2, a3, x, x_stride, x_blk_off, u4_base + 0, acc);
-        ptq1_dot_u4_smem<M_CONST>(a4, a5, a6, a7, x, x_stride, x_blk_off, u4_base + 1, acc);
+        ptq1_dot_u4_smem<M_CONST, FORCE_SPLIT_SMEM, U + 0>(a0, a1, a2, a3, x, x_stride, x_blk_off, xp, acc);
+        ptq1_dot_u4_smem<M_CONST, FORCE_SPLIT_SMEM, U + 1>(a4, a5, a6, a7, x, x_stride, x_blk_off, xp, acc);
 
         __half2 b0, b1, b2, b3, b4, b5, b6, b7, b8, b9;
         ptq1_swar_unpack10_h2(wb, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9);
-        ptq1_dot_u4_smem<M_CONST>(a8, a9, b0, b1, x, x_stride, x_blk_off, u4_base + 2, acc);
-        ptq1_dot_u4_smem<M_CONST>(b2, b3, b4, b5, x, x_stride, x_blk_off, u4_base + 3, acc);
-        ptq1_dot_u4_smem<M_CONST>(b6, b7, b8, b9, x, x_stride, x_blk_off, u4_base + 4, acc);
-    }
+        ptq1_dot_u4_smem<M_CONST, FORCE_SPLIT_SMEM, U + 2>(a8, a9, b0, b1, x, x_stride, x_blk_off, xp, acc);
+        ptq1_dot_u4_smem<M_CONST, FORCE_SPLIT_SMEM, U + 3>(b2, b3, b4, b5, x, x_stride, x_blk_off, xp, acc);
+        ptq1_dot_u4_smem<M_CONST, FORCE_SPLIT_SMEM, U + 4>(b6, b7, b8, b9, x, x_stride, x_blk_off, xp, acc);
+    };
+
+    run_group.template operator()<0>(w0.x, w0.y);
+    run_group.template operator()<1>(w0.z, w0.w);
+    run_group.template operator()<2>(w1.x, w1.y);
 
     __half2 z0, z1, z2, z3;
     uint32_t vz = ((uint32_t)(w2 & 0xFFu)) | (((uint32_t)(w2 >> 8)) << 16);
     ptq1_swar_unpack4_h2(vz, z0, z1, z2, z3);
-    ptq1_dot_u4_smem<M_CONST>(z0, z1, z2, z3, x, x_stride, x_blk_off, 15, acc);
+    ptq1_dot_u4_smem<M_CONST, FORCE_SPLIT_SMEM, 15>(z0, z1, z2, z3, x, x_stride, x_blk_off, xp, acc);
 
     #pragma unroll
     for (int m = 0; m < M_CONST; ++m) {
@@ -1074,8 +1165,18 @@ extern "C" __global__ void ptq1_0_gemv_m5(
     const __half2* __restrict__ x, const float* __restrict__ residual, float* __restrict__ out, int K, int N
 ) { ptq1_0_gemv_tiled_m_impl<5>(qs, scales, x, residual, out, K, N); }
 
-// Deterministic Split-K=3 SMEM-x SWAR PTQ1_0 GEMV for ffn_down (17408->5120) at M=4..5 (ZERO bank conflicts!)
-template <int M_CONST>
+extern "C" __global__ void ptq1_0_gemv_m6(
+    const uint8_t* __restrict__ qs, const __half* __restrict__ scales,
+    const __half2* __restrict__ x, const float* __restrict__ residual, float* __restrict__ out, int K, int N
+) { ptq1_0_gemv_tiled_m_impl<6>(qs, scales, x, residual, out, K, N); }
+
+extern "C" __global__ void ptq1_0_gemv_m7(
+    const uint8_t* __restrict__ qs, const __half* __restrict__ scales,
+    const __half2* __restrict__ x, const float* __restrict__ residual, float* __restrict__ out, int K, int N
+) { ptq1_0_gemv_tiled_m_impl<7>(qs, scales, x, residual, out, K, N); }
+
+// Deterministic Split-K=3 SMEM-x SWAR PTQ1_0 GEMV for ffn_down (17408->5120) at M=4..7 (SGPR <= 97, 0 spills!)
+template <int M_CONST, bool FORCE_SPLIT_SMEM = false>
 static __device__ __forceinline__ void ptq1_0_gemv_sk3_impl(
     const uint8_t* __restrict__ qs,
     const __half* __restrict__ scales,
@@ -1118,7 +1219,7 @@ static __device__ __forceinline__ void ptq1_0_gemv_sk3_impl(
         const uint2 w1 = valid ? reinterpret_cast<const uint2*>(p + 256)[r16] : make_uint2(0, 0);
         const uint16_t w2 = valid ? reinterpret_cast<const uint16_t*>(p + 384)[r16] : 0u;
         const float d = valid ? __half2float(sc_tile[(size_t)blk0 * 16 + r16]) : 0.0f;
-        dot_ptq1_smem_x_m<M_CONST>(w0, w1, w2, d, x, x_stride, blk0 * 64, sum);
+        dot_ptq1_smem_x_m<M_CONST, FORCE_SPLIT_SMEM>(w0, w1, w2, d, x, x_stride, blk0 * 64, sum);
     }
 
     #pragma unroll
@@ -1143,12 +1244,22 @@ static __device__ __forceinline__ void ptq1_0_gemv_sk3_impl(
 extern "C" __global__ void ptq1_0_gemv_sk3_m4(
     const uint8_t* __restrict__ qs, const __half* __restrict__ scales,
     const __half2* __restrict__ x, float* __restrict__ part, int K, int N
-) { ptq1_0_gemv_sk3_impl<4>(qs, scales, x, part, K, N); }
+) { ptq1_0_gemv_sk3_impl<4, false>(qs, scales, x, part, K, N); }
 
 extern "C" __global__ void ptq1_0_gemv_sk3_m5(
     const uint8_t* __restrict__ qs, const __half* __restrict__ scales,
     const __half2* __restrict__ x, float* __restrict__ part, int K, int N
-) { ptq1_0_gemv_sk3_impl<5>(qs, scales, x, part, K, N); }
+) { ptq1_0_gemv_sk3_impl<5, true>(qs, scales, x, part, K, N); }
+
+extern "C" __global__ void ptq1_0_gemv_sk3_m6(
+    const uint8_t* __restrict__ qs, const __half* __restrict__ scales,
+    const __half2* __restrict__ x, float* __restrict__ part, int K, int N
+) { ptq1_0_gemv_sk3_impl<6>(qs, scales, x, part, K, N); }
+
+extern "C" __global__ void ptq1_0_gemv_sk3_m7(
+    const uint8_t* __restrict__ qs, const __half* __restrict__ scales,
+    const __half2* __restrict__ x, float* __restrict__ part, int K, int N
+) { ptq1_0_gemv_sk3_impl<7>(qs, scales, x, part, K, N); }
 
 // Small-Batch (M = 6..16) PTQ1_0 WMMA (4 waves, 16x64)
 extern "C" __global__ void ptq1_0_gemm_wmma_m16(
@@ -2352,12 +2463,12 @@ extern "C" __global__ void gated_delta_net_step(
     uint2* S_out = reinterpret_cast<uint2*>(state_out + (size_t)h * 128 * 128);
     float* sc_out = scales_out + (size_t)h * 128;
 
-    if (M <= 5) {
-        __shared__ float4 s_q[5][32];
-        __shared__ float4 s_k[5][32];
-        __shared__ float s_v[5][32];
-        __shared__ float s_decay[5];
-        __shared__ float s_beta[5];
+    if (M <= 7) {
+        __shared__ float4 s_q[7][32];
+        __shared__ float4 s_k[7][32];
+        __shared__ float s_v[7][32];
+        __shared__ float s_decay[7];
+        __shared__ float s_beta[7];
 
         const int j_base = blockIdx.y * 32;
 
@@ -2599,12 +2710,12 @@ extern "C" __global__ void gated_delta_net_step_f32(
     const float4* S_in = reinterpret_cast<const float4*>(state_in + (size_t)h * 128 * 128);
     float4* S_out = reinterpret_cast<float4*>(state_out + (size_t)h * 128 * 128);
 
-    if (M <= 5) {
-        __shared__ float4 s_q[5][32];
-        __shared__ float4 s_k[5][32];
-        __shared__ float s_v[5][32];
-        __shared__ float s_decay[5];
-        __shared__ float s_beta[5];
+    if (M <= 7) {
+        __shared__ float4 s_q[7][32];
+        __shared__ float4 s_k[7][32];
+        __shared__ float s_v[7][32];
+        __shared__ float s_decay[7];
+        __shared__ float s_beta[7];
 
         const int j_base = blockIdx.y * 32;
 
@@ -3566,12 +3677,13 @@ static __device__ __forceinline__ void full_attn_gqa_splitk_wmma_impl(
     const size_t head_base = (size_t)kvh * (size_t)max_ctx;
     constexpr int N_THR = Q_GROUPS * 128;
 
-    if constexpr (Q_GROUPS == 2) {
-        // Ultra-fast 3-barrier software-pipelined Q8_0 WMMA Split-K (256 threads):
-        //  - Each thread owns 16 bytes (uint4) of K and 16 bytes (uint4) of V for 1 token!
+    if constexpr (Q_GROUPS >= 2) {
+        // Ultra-fast 3-barrier software-pipelined Q8_0 WMMA Split-K (Q_GROUPS=2: 256 thr, Q_GROUPS=3: 384 thr):
+        //  - First 256 threads (waves 0..7) own 16B (uint4) of K and V for 1 token; all Q_GROUPS*4 waves run WMMA!
         //  - Paired __shfl_xor(16) + ds_store_b32 into s_vt[16][324] (eliminates 16-way conflicts!)
-        //  - 3 barriers/tile (down from 4): K_next unpacked during P*V, V unpacked during Softmax!
-        const int kt = tid >> 4;        // 0..15 (even/odd within each wave)
+        //  - 3 barriers/tile: K_next unpacked during P*V, V unpacked during Softmax!
+        const bool is_loader = (tid < 256);
+        const int kt = tid >> 4;        // 0..15 (valid when is_loader)
         const int kl16 = tid & 15;      // 0..15 (16-byte chunk = 16-row tile index!)
         const int kblk = kl16 >> 1;     // 0..7  (exact 32-elem Q8_0 block!)
         const int d_base = kl16 * 16;
@@ -3584,6 +3696,7 @@ static __device__ __forceinline__ void full_attn_gqa_splitk_wmma_impl(
         __half pvsc = __float2half(0.0f);
 
         auto unpack_k_to_lds = [&](int t_pos, uint4 k_raw, __half ksc_val) {
+            if (!is_loader) return;
             uint4* k_dst = reinterpret_cast<uint4*>(&s_k[kt][d_base]);
             if (t_pos < t_end) {
                 const __half2 ksc2 = __half2(ksc_val, ksc_val);
@@ -3610,6 +3723,7 @@ static __device__ __forceinline__ void full_attn_gqa_splitk_wmma_impl(
         };
 
         auto unpack_v_to_lds = [&](int t_pos, uint4 v_raw, __half vsc_val) {
+            if (!is_loader) return;
             uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
             if (t_pos < t_end) {
                 const __half2 vsc2 = __half2(vsc_val, vsc_val);
@@ -3659,7 +3773,7 @@ static __device__ __forceinline__ void full_attn_gqa_splitk_wmma_impl(
         // Prologue: load tile 0 K+V and unpack K0 into s_k
         {
             const int t0 = t_start + kt;
-            if (t0 < t_end) {
+            if (is_loader && t0 < t_end) {
                 const size_t hpos = head_base + (size_t)t0;
                 pk = reinterpret_cast<const uint4*>(k_cache_q8 + hpos * 256)[kl16];
                 pv = reinterpret_cast<const uint4*>(v_cache_q8 + hpos * 256)[kl16];
@@ -3675,7 +3789,7 @@ static __device__ __forceinline__ void full_attn_gqa_splitk_wmma_impl(
             const int t_next = tk_next + kt;
 
             // Phase 1: Prefetch K(tk+16) + compute Q*K^T(tk)
-            if (t_next < t_end) {
+            if (is_loader && t_next < t_end) {
                 const size_t nhpos = head_base + (size_t)t_next;
                 pk = reinterpret_cast<const uint4*>(k_cache_q8 + nhpos * 256)[kl16];
                 pksc = k_cache_sc[nhpos * 8 + kblk];
@@ -3694,7 +3808,7 @@ static __device__ __forceinline__ void full_attn_gqa_splitk_wmma_impl(
 
             // Phase 2: Unpack V(tk) -> s_vt + prefetch V(tk+16) + compute Softmax(tk)
             unpack_v_to_lds(tk + kt, pv, pvsc);
-            if (t_next < t_end) {
+            if (is_loader && t_next < t_end) {
                 const size_t nhpos = head_base + (size_t)t_next;
                 pv = reinterpret_cast<const uint4*>(v_cache_q8 + nhpos * 256)[kl16];
                 pvsc = v_cache_sc[nhpos * 8 + kblk];
@@ -3907,6 +4021,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void full_attn_gqa_splitk_wmma_g
     float* __restrict__ po, float* __restrict__ pml, const int32_t* __restrict__ kvp,
     int ns, int max_ctx, int M
 ) { full_attn_gqa_splitk_wmma_impl<2>(q, kc, ks, vc, vs, po, pml, kvp, ns, max_ctx, M); }
+
+extern "C" __global__ __launch_bounds__(384, 1) void full_attn_gqa_splitk_wmma_g3(
+    const float* __restrict__ q, const int8_t* __restrict__ kc, const __half* __restrict__ ks,
+    const int8_t* __restrict__ vc, const __half* __restrict__ vs,
+    float* __restrict__ po, float* __restrict__ pml, const int32_t* __restrict__ kvp,
+    int ns, int max_ctx, int M
+) { full_attn_gqa_splitk_wmma_impl<3>(q, kc, ks, vc, vs, po, pml, kvp, ns, max_ctx, M); }
 
 // ============================================================================
 // 13c. ZERO-SPILL 3-Barrier Bq=32, Bk=32 12-Wave D-Split=2 GQA 6:1 WMMA FA2 Prefill!
@@ -4536,15 +4657,163 @@ extern "C" __global__ void argmax_vocab_f32(
     }
 }
 
-// Exact GPU Top-32 selection over vocab logits [M, vocab] -> sorted (out_vals, out_ids) [M, 32].
-// Pass 1 keeps each thread's top-3 in VGPRs + 4th-largest value v3; fast 32-step register
-// reduction extracts top-32 with ~144 B LDS and zero global re-reads (99.97% of rows).
-// If any thread has v3 > lb (0.03% of rows), a verified exact fallback rescans once for v > lb.
+// ============================================================================
+// 14b. GPU Sampling Uniforms, Philox4x32-10 PRNG, Presence Penalty & Chained Draft Tails
+// ============================================================================
+struct SamplingParamsDev {
+    float inv_temp;
+    float top_p;
+    float min_p;
+    float presence_penalty;
+    int32_t top_k;
+    uint32_t seed_lo;
+    uint32_t seed_hi;
+    uint32_t counter_base;
+};
+
+static __device__ __forceinline__ float philox4x32_10_f32(
+    uint32_t key0,
+    uint32_t key1,
+    uint32_t ctr0,
+    uint32_t ctr1
+) {
+    uint32_t c0 = ctr0, c1 = ctr1, c2 = 0u, c3 = 0u;
+    uint32_t k0 = key0, k1 = key1;
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = (uint64_t)0xD2511F53u * (uint64_t)c0;
+        const uint64_t p1 = (uint64_t)0xCD9E8D57u * (uint64_t)c2;
+        const uint32_t lo0 = (uint32_t)p0;
+        const uint32_t hi0 = (uint32_t)(p0 >> 32);
+        const uint32_t lo1 = (uint32_t)p1;
+        const uint32_t hi1 = (uint32_t)(p1 >> 32);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    return (float)(c0 >> 8) * (1.0f / 16777216.0f);
+}
+
+// Commit up to 7 accepted token IDs into the GPU presence bitmap (0 H2D DMA, 0 mutation on rejected drafts!)
+extern "C" __global__ void presence_bitmap_set_tokens(
+    uint32_t* __restrict__ bitmap,
+    int32_t t0, int32_t t1, int32_t t2, int32_t t3, int32_t t4, int32_t t5, int32_t t6,
+    int count
+) {
+    const int tid = threadIdx.x;
+    if (tid >= count) return;
+    int32_t toks[7] = { t0, t1, t2, t3, t4, t5, t6 };
+    const int32_t t = toks[tid];
+    if (t >= 0) {
+        atomicOr(&bitmap[(uint32_t)t >> 5], 1u << ((uint32_t)t & 31u));
+    }
+}
+
+// Chained Greedy Draft Argmax + Online Softmax p_max + On-Device Next-Step State Update:
+//   - Computes exact argmax (identical tie-break to argmax_vocab_f32) AND exact p_max = softmax(logits)[argmax]
+//     in a single pass over vocab logits.
+//   - Writes drafted token to draft_out_tokens[draft_step], next_tok_dev[0], and advances mtp_kv_pos_dev!
+extern "C" __global__ void argmax_vocab_draft_f32(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ draft_out_tokens,
+    float* __restrict__ draft_out_pmax,
+    int32_t* __restrict__ next_tok_dev,
+    int32_t* __restrict__ mtp_kv_pos_dev,
+    int32_t* __restrict__ mtp_last_kv_pos_dev,
+    int vocab,
+    int draft_step
+) {
+    __shared__ float s_val[32];
+    __shared__ float s_l[32];
+    __shared__ int32_t s_idx[32];
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    float best_v = -1e30f;
+    float l_sum = 0.0f;
+    int32_t best_i = 0;
+
+    for (int i = tid; i < vocab; i += 1024) {
+        const float v = logits[i];
+        if (v > best_v) {
+            l_sum = (best_v > -1e29f) ? (l_sum * __expf(best_v - v) + 1.0f) : 1.0f;
+            best_v = v;
+            best_i = i;
+        } else if (v > best_v - 20.0f) {
+            l_sum += __expf(v - best_v);
+        }
+    }
+
+    #pragma unroll
+    for (int s = 16; s >= 1; s >>= 1) {
+        const float ov = __shfl_xor(best_v, s, 32);
+        const float ol = __shfl_xor(l_sum, s, 32);
+        const int32_t oi = __shfl_xor(best_i, s, 32);
+        if (ov > best_v) {
+            l_sum = ol + ((best_v > -1e29f) ? l_sum * __expf(best_v - ov) : 0.0f);
+            best_v = ov;
+            best_i = oi;
+        } else if (ov == best_v) {
+            l_sum += ol;
+            if (oi < best_i) best_i = oi;
+        } else if (ov > -1e29f) {
+            l_sum += ol * __expf(ov - best_v);
+        }
+    }
+    if (lane == 0) {
+        s_val[wave] = best_v;
+        s_l[wave] = l_sum;
+        s_idx[wave] = best_i;
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        best_v = s_val[lane];
+        l_sum = s_l[lane];
+        best_i = s_idx[lane];
+        #pragma unroll
+        for (int s = 16; s >= 1; s >>= 1) {
+            const float ov = __shfl_xor(best_v, s, 32);
+            const float ol = __shfl_xor(l_sum, s, 32);
+            const int32_t oi = __shfl_xor(best_i, s, 32);
+            if (ov > best_v) {
+                l_sum = ol + ((best_v > -1e29f) ? l_sum * __expf(best_v - ov) : 0.0f);
+                best_v = ov;
+                best_i = oi;
+            } else if (ov == best_v) {
+                l_sum += ol;
+                if (oi < best_i) best_i = oi;
+            } else if (ov > -1e29f) {
+                l_sum += ol * __expf(ov - best_v);
+            }
+        }
+        if (lane == 0) {
+            draft_out_tokens[draft_step] = best_i;
+            draft_out_pmax[draft_step] = (l_sum > 0.0f) ? (1.0f / l_sum) : 1.0f;
+            next_tok_dev[0] = best_i;
+            const int32_t nxt = mtp_last_kv_pos_dev[0] + 1;
+            mtp_kv_pos_dev[0] = nxt;
+            mtp_last_kv_pos_dev[0] = nxt;
+        }
+    }
+}
+
+// Exact GPU Top-32 selection over vocab logits [M, vocab] -> sorted (out_vals, out_ids) [M, 32],
+// with optional exact presence_penalty (committed bitmap + speculative round tokens, zero mutation!).
 extern "C" __global__ void topk32_vocab_f32(
     const float* __restrict__ logits,
     float* __restrict__ out_vals,
     int32_t* __restrict__ out_ids,
-    int vocab
+    int vocab,
+    const uint32_t* __restrict__ presence_bitmap,
+    const SamplingParamsDev* __restrict__ sp,
+    const int32_t* __restrict__ spec_tokens,
+    int spec_count_base
 ) {
     __shared__ float s_v[1024];
     __shared__ int32_t s_i[1024];
@@ -4561,12 +4830,39 @@ extern "C" __global__ void topk32_vocab_f32(
     const int m = blockIdx.x;
     const float* row = logits + (size_t)m * vocab;
 
+    const float pen = (sp != nullptr) ? sp->presence_penalty : 0.0f;
+    const bool has_pen = (pen != 0.0f);
+    int n_spec = 0;
+    int32_t st[8];
+    if (has_pen && spec_count_base >= 0 && spec_tokens != nullptr) {
+        n_spec = spec_count_base + m;
+        if (n_spec > 8) n_spec = 8;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            st[s] = (s < n_spec) ? spec_tokens[s] : -1;
+        }
+    }
+
+    auto read_logit = [&](int idx) -> float {
+        float v = row[idx];
+        if (has_pen) {
+            bool seen = (presence_bitmap != nullptr) && (((presence_bitmap[(uint32_t)idx >> 5] >> ((uint32_t)idx & 31u)) & 1u) != 0u);
+            if (!seen && n_spec > 0) {
+                for (int s = 0; s < n_spec; ++s) {
+                    if (st[s] == idx) { seen = true; break; }
+                }
+            }
+            if (seen) v -= pen;
+        }
+        return v;
+    };
+
     constexpr float NEG_INF = -3.4028234e38f;
     float v0 = NEG_INF, v1 = NEG_INF, v2 = NEG_INF, v3 = NEG_INF;
     int32_t i0 = vocab, i1 = vocab, i2 = vocab;
 
     for (int i = tid; i < vocab; i += 512) {
-        const float v = row[i];
+        const float v = read_logit(i);
         if (v > v0) {
             v3 = v2;
             v2 = v1; i2 = i1;
@@ -4652,7 +4948,6 @@ extern "C" __global__ void topk32_vocab_f32(
     }
 
     // Rare exact fallback (~0.03% of rows where one thread holds >=4 of the true top-32):
-    // Combine the 32 extracted candidates with any remaining row[i] > lb.
     if (tid < 32) {
         s_v[tid] = out_vals[(size_t)m * 32 + tid];
         s_i[tid] = out_ids[(size_t)m * 32 + tid];
@@ -4660,7 +4955,7 @@ extern "C" __global__ void topk32_vocab_f32(
     __syncthreads();
 
     for (int i = tid; i < vocab; i += 512) {
-        const float v = row[i];
+        const float v = read_logit(i);
         if (v > lb && i != init_i0 && i != init_i1 && i != init_i2) {
             const int pos = atomicAdd(&s_cnt, 1);
             if (pos < 1024) {
@@ -4732,7 +5027,7 @@ extern "C" __global__ void topk32_vocab_f32(
         float bv = NEG_INF;
         int32_t bi = vocab;
         for (int i = tid; i < vocab; i += 512) {
-            const float v = row[i];
+            const float v = read_logit(i);
             if (v > bv || (v == bv && i < bi)) {
                 bool taken = false;
                 for (int p = 0; p < k; ++p) {
@@ -4778,6 +5073,109 @@ extern "C" __global__ void topk32_vocab_f32(
             }
         }
         __syncthreads();
+    }
+}
+
+// 1-Wave32 GPU Stochastic Top-K Sampler (Philox4x32-10) for Chained MTP Draft HIP Graphs:
+//   - Applies exact temperature softmax, min_p, top_p nucleus truncation, and renormalization on-device.
+//   - Records exact normalized q(x) (ids + probs + len), p_max, q(chosen), sampled token, updates
+//     spec_tokens[draft_step] for exact next-step presence_penalty, writes next_tok_dev[0], and
+//     increments mtp_kv_pos_dev & mtp_last_kv_pos_dev in ~2 us with 0 spills!
+extern "C" __global__ void topk32_sample_draft_step_f32(
+    const float* __restrict__ topk_vals,
+    const int32_t* __restrict__ topk_ids,
+    const SamplingParamsDev* __restrict__ sp,
+    int32_t* __restrict__ draft_out_tokens,
+    float* __restrict__ draft_out_pmax,
+    float* __restrict__ draft_out_qchosen,
+    float* __restrict__ draft_q_probs,
+    int32_t* __restrict__ draft_q_ids,
+    int32_t* __restrict__ draft_q_len,
+    int32_t* __restrict__ spec_tokens,
+    int32_t* __restrict__ next_tok_dev,
+    int32_t* __restrict__ mtp_kv_pos_dev,
+    int32_t* __restrict__ mtp_last_kv_pos_dev,
+    int draft_step
+) {
+    const int lane = threadIdx.x; // 0..31
+    const int top_k = (sp->top_k >= 1 && sp->top_k <= 32) ? sp->top_k : 32;
+    const float inv_t = sp->inv_temp;
+    const float min_p = sp->min_p;
+    const float top_p = sp->top_p;
+
+    const float val = topk_vals[lane];
+    const int32_t id = topk_ids[lane];
+    const float max_l = __shfl(val, 0, 32);
+
+    float p = (lane < top_k) ? expf((val - max_l) * inv_t) : 0.0f;
+    float sum = wave32_sum(p);
+    if (sum > 0.0f) p /= sum;
+
+    // min_p filter
+    if (min_p > 0.0f) {
+        const float thresh = __shfl(p, 0, 32) * min_p;
+        if (p < thresh) p = 0.0f;
+    }
+
+    // top_p nucleus filter (exact inclusive prefix sum matching CPU Sampler::filtered_probs_from_topk)
+    float cum = p;
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const float prev = __shfl_up(cum, s, 32);
+        if (lane >= s) cum += prev;
+    }
+    const float prev_cum = (lane > 0) ? __shfl_up(cum, 1, 32) : 0.0f;
+    if (top_p < 1.0f && lane > 0 && prev_cum >= top_p) {
+        p = 0.0f;
+    }
+
+    // Renormalize filtered q(x)
+    const float norm = wave32_sum(p);
+    if (norm > 0.0f) {
+        p /= norm;
+    } else {
+        p = (lane == 0) ? 1.0f : 0.0f;
+    }
+
+    const int q_base = draft_step * 32;
+    draft_q_probs[q_base + lane] = p;
+    draft_q_ids[q_base + lane] = id;
+
+    // Lane 0 draws Philox4x32-10 and picks the token + records exact count and confidences
+    __shared__ float s_p[32];
+    __shared__ int32_t s_id[32];
+    s_p[lane] = p;
+    s_id[lane] = id;
+    __syncthreads();
+
+    if (lane == 0) {
+        int k_keep = 0;
+        for (int j = 0; j < top_k; ++j) {
+            if (s_p[j] > 0.0f) k_keep = j + 1;
+        }
+        if (k_keep < 1) k_keep = 1;
+
+        float r = philox4x32_10_f32(sp->seed_lo, sp->seed_hi, sp->counter_base, (uint32_t)draft_step);
+        int32_t chosen_tok = s_id[0];
+        float chosen_p = s_p[0];
+        for (int j = 0; j < k_keep; ++j) {
+            r -= s_p[j];
+            if (r <= 0.0f) {
+                chosen_tok = s_id[j];
+                chosen_p = s_p[j];
+                break;
+            }
+        }
+
+        draft_out_tokens[draft_step] = chosen_tok;
+        draft_out_pmax[draft_step] = s_p[0];
+        draft_out_qchosen[draft_step] = chosen_p;
+        draft_q_len[draft_step] = k_keep;
+        spec_tokens[draft_step] = chosen_tok;
+        next_tok_dev[0] = chosen_tok;
+        const int32_t nxt = mtp_last_kv_pos_dev[0] + 1;
+        mtp_kv_pos_dev[0] = nxt;
+        mtp_last_kv_pos_dev[0] = nxt;
     }
 }
 
