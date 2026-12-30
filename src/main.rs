@@ -1199,6 +1199,90 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
         }
         println!("  full_attn_flash_prefill_q8_splitk(M=37, kv=113..150, splits=7) max_abs_err = {max_err_sk_cpu:.2e} (vs 1-split GPU: {max_err_sk_vs_1s:.2e})");
         assert!(max_err_sk_cpu < 5e-3 && max_err_sk_vs_1s < 1e-3, "full_attn_flash_prefill_q8_splitk failed: cpu={max_err_sk_cpu}, vs1s={max_err_sk_vs_1s}");
+
+        // Verify Split-K WMMA decode attention (wmma_g1 M=2, wmma_g2 M=4/5, wmma_g3 M=6/7)
+        // against exact CPU FP32 reference across full tiles, partial tails, causal boundary & empty splits!
+        let mut q_dec_f = vec![0.0f32; 7 * 24 * 256];
+        for i in 0..q_dec_f.len() {
+            q_dec_f[i] = ((next_u32() % 2000) as f32 - 1000.0) * 0.002;
+        }
+        let q_dec_dev = hip.alloc(q_dec_f.len() * 4)?;
+        hip.upload(&q_dec_dev, &q_dec_f)?;
+        let po_dec_dev = hip.alloc_zeroed(7 * 24 * 128 * 256 * 4)?;
+        let pml_dec_dev = hip.alloc_zeroed(7 * 24 * 128 * 2 * 4)?;
+        let out_dec_dev = hip.alloc_zeroed(7 * 24 * 256 * 4)?;
+        hip.sync()?;
+
+        let kv_dec = 137usize;
+        hip.upload(&kvp_dev, &[kv_dec as i32])?;
+        for &(m_dec, ns_dec, wk_name, wthr) in &[
+            (2usize, 5i32, "full_attn_gqa_splitk_wmma_g1", 128u32),
+            (4usize, 7i32, "full_attn_gqa_splitk_wmma_g2", 256u32),
+            (5usize, 7i32, "full_attn_gqa_splitk_wmma_g2", 256u32),
+            (6usize, 7i32, "full_attn_gqa_splitk_wmma_g3", 384u32),
+            (7usize, 7i32, "full_attn_gqa_splitk_wmma_g3", 384u32),
+        ] {
+            let mut qp = q_dec_dev.ptr();
+            let mut kc = kq_sk_dev.ptr();
+            let mut ks = ks_sk_dev.ptr();
+            let mut vc = vq_sk_dev.ptr();
+            let mut vs = vs_sk_dev.ptr();
+            let mut po = po_dec_dev.ptr();
+            let mut pml = pml_dec_dev.ptr();
+            let mut kvpp = kvp_dev.ptr();
+            let mut ns_i = ns_dec;
+            let mut mc_i = max_ctx_sk as i32;
+            let mut mi_i = m_dec as i32;
+            let mut a1 = [
+                arg_ptr(&mut qp), arg_ptr(&mut kc), arg_ptr(&mut ks),
+                arg_ptr(&mut vc), arg_ptr(&mut vs), arg_ptr(&mut po), arg_ptr(&mut pml),
+                arg_ptr(&mut kvpp), arg_ptr(&mut ns_i), arg_ptr(&mut mc_i), arg_ptr(&mut mi_i),
+            ];
+            hip.launch(hip.kernel(wk_name), (4, ns_dec as u32, 1), (wthr, 1, 1), 0, &mut a1)?;
+            let mut op = out_dec_dev.ptr();
+            let mut a2 = [arg_ptr(&mut po), arg_ptr(&mut pml), arg_ptr(&mut op), arg_ptr(&mut ns_i)];
+            hip.launch(hip.kernel("full_attn_gqa_splitk_reduce"), (24, m_dec as u32, 1), (256, 1, 1), 0, &mut a2)?;
+
+            let mut out_gpu_dec = vec![0.0f32; m_dec * 24 * 256];
+            hip.download(&mut out_gpu_dec, &out_dec_dev)?;
+
+            let mut max_err_dec = 0.0f32;
+            for m_i in 0..m_dec {
+                let causal_end = kv_dec + m_i + 1;
+                for qh in 0..24usize {
+                    let kvh = qh / 6;
+                    let mut scores = vec![0.0f32; causal_end];
+                    let mut smax = f32::NEG_INFINITY;
+                    for t in 0..causal_end {
+                        let hpos = kvh * max_ctx_sk + t;
+                        let mut dot = 0.0f32;
+                        for d in 0..256usize {
+                            let kf = (k_q8_sk[hpos * 256 + d] as f32) * f16::from_bits(k_sc_sk[hpos * 8 + d / 32]).to_f32();
+                            dot += (q_dec_f[(m_i * 24 + qh) * 256 + d] * 0.0625) * kf;
+                        }
+                        scores[t] = dot;
+                        if dot > smax { smax = dot; }
+                    }
+                    let mut lsum = 0.0f32;
+                    let mut o_ref = [0.0f32; 256];
+                    for t in 0..causal_end {
+                        let p = (scores[t] - smax).exp();
+                        lsum += p;
+                        let hpos = kvh * max_ctx_sk + t;
+                        for d in 0..256usize {
+                            let vf = (v_q8_sk[hpos * 256 + d] as f32) * f16::from_bits(v_sc_sk[hpos * 8 + d / 32]).to_f32();
+                            o_ref[d] += p * vf;
+                        }
+                    }
+                    for d in 0..256usize {
+                        let e = (out_gpu_dec[(m_i * 24 + qh) * 256 + d] - o_ref[d] / lsum).abs();
+                        if e > max_err_dec { max_err_dec = e; }
+                    }
+                }
+            }
+            println!("  {wk_name}(M={m_dec}, kv={kv_dec}, splits={ns_dec}) max_abs_err = {max_err_dec:.2e}");
+            assert!(max_err_dec < 5e-3, "{wk_name}(M={m_dec}) failed: max_abs_err={max_err_dec}");
+        }
     }
 
     // Test q4_0_gemm_wmma (M=72, K=128, N=144) against exact CPU Q4_0 reference
@@ -1561,12 +1645,12 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
         );
     }
 
-    // Profile TRUE 16-layer COLD Q8_0 Split-K Decode Attention (2.28 GB GDDR6, zero L2 reuse!)
-    println!("\n[profile] TRUE 16-Layer COLD Q8_0 Split-K Decode Attention (ctx=65536, M=1, M=4, M=5):");
-    let q_buf = hip.alloc_zeroed(5 * 24 * 256 * 4)?;
-    let part_o = hip.alloc_zeroed(5 * 24 * 128 * 256 * 4)?;
-    let part_ml = hip.alloc_zeroed(5 * 24 * 128 * 2 * 4)?;
-    let attn_out = hip.alloc_zeroed(5 * 24 * 256 * 4)?;
+    // Profile TRUE 16-layer COLD Q8_0 Split-K Decode Attention (up to 3.42 GB GDDR6, zero L2 reuse!)
+    println!("\n[profile] TRUE 16-Layer COLD Q8_0 Split-K Decode Attention (18K..96K, M=1, M=4..7):");
+    let q_buf = hip.alloc_zeroed(7 * 24 * 256 * 4)?;
+    let part_o = hip.alloc_zeroed(7 * 24 * 128 * 256 * 4)?;
+    let part_ml = hip.alloc_zeroed(7 * 24 * 128 * 2 * 4)?;
+    let attn_out = hip.alloc_zeroed(7 * 24 * 256 * 4)?;
     let kv_pos_dev = hip.alloc_zeroed(16)?;
     hip.sync()?;
     let kvp = [65535i32];
@@ -1586,23 +1670,25 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             vss.push(hip.alloc_zeroed(stride * 4 * 8 * 2)?);
         }
         hip.sync()?;
-        for &(ctx_sk, m_sk, ns_val, use_wmma) in &[
-            (18432usize, 4u32, 15i32, true),
-            (18432, 4, 30, true),
-            (18432, 4, 45, true),
-            (18432, 4, 60, true),
-            (18432, 5, 30, true),
-            (18432, 5, 60, true),
-            (32768, 4, 15, true),
-            (32768, 4, 30, true),
-            (32768, 4, 45, true),
-            (32768, 4, 60, true),
-            (65536, 1, 60, false),
-            (65536, 4, 30, true),
-            (65536, 4, 45, true),
-            (65536, 4, 60, true),
-            (65536, 5, 30, true),
-            (65536, 5, 60, true),
+        for &(ctx_sk, m_sk, ns_val, mode) in &[
+            (18432usize, 4u32, 30i32, 1u8),
+            (18432, 6, 30, 1),
+            (18432, 6, 60, 1),
+            (32768, 4, 30, 1),
+            (32768, 5, 30, 1),
+            (32768, 6, 30, 1),
+            (32768, 6, 60, 1),
+            (65536, 1, 60, 0),
+            (65536, 4, 30, 1),
+            (65536, 4, 60, 1),
+            (65536, 6, 30, 1),
+            (65536, 6, 60, 1),
+            (98304, 4, 30, 1),
+            (98304, 5, 30, 1),
+            (98304, 6, 30, 1),
+            (98304, 6, 60, 1),
+            (98304, 7, 30, 1),
+            (98304, 7, 60, 1),
         ] {
             let kvp = [(ctx_sk - 1) as i32];
             hip.upload(&kv_pos_dev, &kvp)?;
@@ -1621,11 +1707,17 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
                 for l in 0..16 {
                     let mut kc_p = kqs[l].ptr(); let mut ks_p = kss[l].ptr();
                     let mut vc_p = vqs[l].ptr(); let mut vs_p = vss[l].ptr();
-                    if !use_wmma {
+                    if mode == 0 {
                         let mut a1 = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut kvp_p), arg_ptr(&mut ns), arg_ptr(&mut max_ctx_i32)];
                         hip.launch(hip.kernel("full_attn_gqa_splitk"), (4, ns as u32, 1), (192, 1, 1), 0, &mut a1)?;
                     } else {
-                        let (wk, wthr) = if m_sk <= 2 { ("full_attn_gqa_splitk_wmma_g1", 128u32) } else { ("full_attn_gqa_splitk_wmma_g2", 256u32) };
+                        let (wk, wthr) = if m_sk <= 2 {
+                            ("full_attn_gqa_splitk_wmma_g1", 128u32)
+                        } else if m_sk <= 5 {
+                            ("full_attn_gqa_splitk_wmma_g2", 256u32)
+                        } else {
+                            ("full_attn_gqa_splitk_wmma_g3", 384u32)
+                        };
                         let mut a1 = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut kvp_p), arg_ptr(&mut ns), arg_ptr(&mut max_ctx_i32), arg_ptr(&mut mi)];
                         hip.launch(hip.kernel(wk), (4, ns as u32, 1), (wthr, 1, 1), 0, &mut a1)?;
                     }
@@ -1642,7 +1734,7 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             hip.sync()?;
             let ms_16l = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
             let eff_gbps = kv_bytes_16l / (ms_16l * 1e6);
-            let tag = if use_wmma { "WMMA  " } else { "SCALAR" };
+            let tag = if mode == 0 { "SCALAR" } else { "WMMA  " };
             println!(
                 "  ctx={ctx_sk:5} M={m_sk} {tag} splits={ns_val:2}: {:6.1} us/layer | x16 = {ms_16l:6.2} ms | COLD KV_BW = {eff_gbps:5.1} GB/s ({:.2} ms/q)",
                 ms_16l * 1000.0 / 16.0, ms_16l / (m_sk as f64)

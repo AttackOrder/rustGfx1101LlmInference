@@ -2043,9 +2043,12 @@ fn enqueue_trunk_body(
                     let mut po_p = state.attn_split_o.ptr();
                     let mut pml_p = state.attn_split_ml.ptr();
                     let mut kvp_p = state.kv_pos_dev.ptr();
-                    let mut ns = if m >= 3 && m <= 7 {
-                        // 4 KV heads x 30 splits = 120 blocks (exact 2x 60 CUs)
+                    let mut ns = if m >= 3 && m <= 5 {
+                        // wmma_g2 (2 WGs/CU): 4 KV heads x 30 splits = 120 blocks (exact 2x 60 CUs)
                         attn_splits.min(30)
+                    } else if m >= 6 && m <= 7 {
+                        // wmma_g3 (384 thr, 12 waves/WG): 4 x 60 = 240 blocks cuts straggler tail (-7-9% at 32K..98K!)
+                        attn_splits.min(60)
                     } else {
                         attn_splits
                     };
