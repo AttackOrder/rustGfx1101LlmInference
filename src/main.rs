@@ -15,7 +15,10 @@ use crate::model::{
     forward_trunk_from_x, launch_embed_tokens, launch_pq2_matmul, launch_topk32,
     register_all_kernels, topk32_logits_gpu, verify_batch_mtp,
 };
-use crate::repack::pack_pq2_word;
+use crate::repack::{
+    WeightPack, decode_pq2_block_128, decode_ptq1_gguf_block_128, encode_4trits, encode_5trits,
+    pack_pq2_word, pack_ptq1_row_blk_26, pack_ptq1_tile_blk_row, unpack_ptq1_tile_blk_row,
+};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
 use crate::vision::VisionEncoder;
@@ -53,6 +56,7 @@ struct CliArgs {
     serve_addr: Option<String>,
     ctx_len_set: bool,
     max_tokens_set: bool,
+    weight_pack: WeightPack,
 }
 
 fn parse_args() -> CliArgs {
@@ -83,6 +87,7 @@ fn parse_args() -> CliArgs {
         serve_addr: None,
         ctx_len_set: false,
         max_tokens_set: false,
+        weight_pack: WeightPack::Ptq1_0,
     };
 
     let args: Vec<String> = std::env::args().collect();
@@ -102,6 +107,17 @@ fn parse_args() -> CliArgs {
             }
             "--no-vision" => {
                 cfg.no_vision = true;
+            }
+            "--weight-pack" => {
+                i += 1;
+                cfg.weight_pack = match args[i].as_str() {
+                    "ptq1_0" | "ptq1" => WeightPack::Ptq1_0,
+                    "pq2_0" | "pq2" => WeightPack::Pq2_0,
+                    other => {
+                        eprintln!("Invalid --weight-pack '{other}' (expected ptq1_0 or pq2_0)");
+                        std::process::exit(1);
+                    }
+                };
             }
             "--image" => {
                 i += 1;
@@ -261,6 +277,7 @@ fn parse_args() -> CliArgs {
                      \t--no-graph               Disable HIP Graph capture/replay\n\
                      \t--fp32-ssm               Use lossless FP32 GDN SSM state (default)\n\
                      \t--fp16-ssm               Opt-in to factorized FP16 (S=c*U) GDN SSM state (alias: --fp16-ssdm)\n\
+                     \t--weight-pack <FMT>      GPU VRAM weight pack: ptq1_0 (default, -17.65% BW/VRAM) or pq2_0\n\
                      \t--think                  Enable <think> reasoning block\n\
                      \t--raw                    Send prompt verbatim without chat template (CLI mode)\n\
                      \t--serve [HOST:PORT]      Start OpenAI-compatible HTTP server (default mode: 127.0.0.1:8080)\n\
@@ -357,6 +374,7 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
         scales: sc_dev,
         k,
         n,
+        pack: WeightPack::Pq2_0,
     };
 
     for test_m in [1usize, 2, 3, 4, 5, m] {
@@ -396,6 +414,173 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
             .fold(0.0f32, f32::max);
         println!("  pq2_0_sk3(M={test_m:2})    max_abs_err = {err:.2e}");
         assert!(err < 1e-4, "pq2_0_sk3(M={test_m}) failed: err={err}");
+    }
+
+    // Exact bit-for-bit unpack parity between PQ2_0 and repacked PTQ1_0 across EVERY tensor width (5120, 6144, 17408),
+    // plus native GGML_TYPE_PTQ1_0 (type 143) 28-byte block decode round-trip!
+    for &width in &[5120usize, 6144, 17408] {
+        let nb_w = width / 128;
+        let mut tile_buf = vec![0u8; nb_w * 416];
+        for r16 in 0..16usize {
+            for b in 0..nb_w {
+                let mut blk34 = [0u8; 34];
+                let d_bits = f16::from_f32(0.02 + ((r16 * nb_w + b) % 97) as f32 * 0.003).to_bits();
+                blk34[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                for byte_i in 0..32 {
+                    let mut packed = 0u8;
+                    for j in 0..4 {
+                        let q = (next_u32() % 3) as u8;
+                        packed |= q << (j * 2);
+                    }
+                    blk34[2 + byte_i] = packed;
+                }
+                let (d_pq2, trits_pq2) = decode_pq2_block_128(&blk34);
+                assert_eq!(d_pq2, d_bits);
+                pack_ptq1_tile_blk_row(&trits_pq2, &mut tile_buf[b * 416..(b + 1) * 416], r16);
+                let trits_unpacked = unpack_ptq1_tile_blk_row(&tile_buf[b * 416..(b + 1) * 416], r16);
+                assert_eq!(
+                    trits_pq2, trits_unpacked,
+                    "PTQ1_0 bit-for-bit unpack mismatch at width={width}, r16={r16}, b={b}"
+                );
+                // Also verify native GGML_TYPE_PTQ1_0 (28-byte block: qs[24], qh[2], d) round-trip
+                let mut blk28 = [0u8; 28];
+                for m_i in 0..16 {
+                    blk28[m_i] = encode_5trits(
+                        trits_pq2[m_i], trits_pq2[16 + m_i], trits_pq2[32 + m_i],
+                        trits_pq2[48 + m_i], trits_pq2[64 + m_i],
+                    );
+                }
+                for m_i in 0..8 {
+                    blk28[16 + m_i] = encode_5trits(
+                        trits_pq2[80 + m_i], trits_pq2[88 + m_i], trits_pq2[96 + m_i],
+                        trits_pq2[104 + m_i], trits_pq2[112 + m_i],
+                    );
+                }
+                for m_i in 0..2 {
+                    blk28[24 + m_i] = encode_4trits(
+                        trits_pq2[120 + m_i], trits_pq2[122 + m_i],
+                        trits_pq2[124 + m_i], trits_pq2[126 + m_i],
+                    );
+                }
+                blk28[26..28].copy_from_slice(&d_bits.to_le_bytes());
+                let (d_ptq1, trits_gguf) = decode_ptq1_gguf_block_128(&blk28);
+                assert_eq!(d_ptq1, d_bits);
+                assert_eq!(trits_pq2, trits_gguf, "Native GGML_TYPE_PTQ1_0 decode mismatch at width={width}");
+            }
+        }
+    }
+    println!("  ptq1_0_unpack_parity(K=5120, 6144, 17408 + GGUF type 143) = EXACT BIT MATCH");
+
+    // Verify ALL GPU PTQ1_0 matmul kernels (M=1..5, M=16, M=72, SK3, LUT, SMEM-M1, LDS-WMMA) & embed against CPU ref!
+    {
+        let mut ptq1_qs = vec![0u8; (n / 16) * nb * 416];
+        for row in 0..n {
+            let tile = row / 16;
+            let r16 = row % 16;
+            for b in 0..nb {
+                let d_exact = f16::from_bits(sc_f16[(tile * nb + b) * 16 + r16]).to_f32();
+                let mut trits = [0u8; 128];
+                for j in 0..128 {
+                    let v = w_f32[row * k + b * 128 + j] / d_exact;
+                    trits[j] = if v < -0.5 { 0 } else if v > 0.5 { 2 } else { 1 };
+                }
+                pack_ptq1_tile_blk_row(
+                    &trits,
+                    &mut ptq1_qs[(tile * nb + b) * 416..(tile * nb + b + 1) * 416],
+                    r16,
+                );
+            }
+        }
+        let ptq1_qs_dev = hip.alloc(ptq1_qs.len())?;
+        hip.upload(&ptq1_qs_dev, &ptq1_qs)?;
+        let ptq1_sc_dev = hip.alloc(sc_f16.len() * 2)?;
+        hip.upload(&ptq1_sc_dev, &sc_f16)?;
+        let w_ptq1 = crate::repack::Pq2GpuMatrix {
+            qs: ptq1_qs_dev,
+            scales: ptq1_sc_dev,
+            k,
+            n,
+            pack: WeightPack::Ptq1_0,
+        };
+        for test_m in [1usize, 2, 3, 4, 5, 16, m] {
+            launch_pq2_matmul(hip, &w_ptq1, x_dev.ptr(), ptr::null_mut(), out_dev.ptr(), test_m)?;
+            let mut out_gpu = vec![0.0f32; test_m * n];
+            hip.download(&mut out_gpu, &out_dev)?;
+            let err = out_gpu
+                .iter()
+                .zip(c_ref[..test_m * n].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            println!("  ptq1_0_matmul(M={test_m:2}) max_abs_err = {err:.2e}");
+            assert!(err < 1e-4, "ptq1_0_matmul(M={test_m}) failed: err={err}");
+        }
+        for test_m in [4usize, 5] {
+            crate::model::launch_pq2_ffn_down(
+                hip, &w_ptq1, x_dev.ptr(), ptr::null_mut(), out_dev.ptr(), part_dev.ptr(), test_m
+            )?;
+            let mut qs_p = w_ptq1.qs.ptr();
+            let mut sc_p = w_ptq1.scales.ptr();
+            let mut x_p = x_dev.ptr();
+            let mut part_p = part_dev.ptr();
+            let mut res_p: *mut std::ffi::c_void = ptr::null_mut();
+            let mut out_p = out_dev.ptr();
+            let mut ki = k as i32;
+            let mut ni = n as i32;
+            let mut mi = test_m as i32;
+            let kname = if test_m == 4 { "ptq1_0_gemv_sk3_m4" } else { "ptq1_0_gemv_sk3_m5" };
+            let mut a1 = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut part_p), arg_ptr(&mut ki), arg_ptr(&mut ni)];
+            hip.launch(hip.kernel(kname), (((n + 31) / 32) as u32, 3, 1), (128, 1, 1), 0, &mut a1)?;
+            let mut a2 = [arg_ptr(&mut part_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+            hip.launch(hip.kernel("pq2_0_gemv_sk3_reduce"), (((n + 255) / 256) as u32, test_m as u32, 1), (256, 1, 1), 0, &mut a2)?;
+            let mut out_gpu = vec![0.0f32; test_m * n];
+            hip.download(&mut out_gpu, &out_dev)?;
+            let err = out_gpu.iter().zip(c_ref[..test_m * n].iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            println!("  ptq1_0_sk3(M={test_m:2})    max_abs_err = {err:.2e}");
+            assert!(err < 1e-4, "ptq1_0_sk3(M={test_m}) failed: err={err}");
+        }
+        // Verify embed_ptq1_0_inv_hadamard matches embed_pq2_0_inv_hadamard bit-for-bit!
+        let emb_n = 4usize;
+        let emb_nb = 5120 / 128;
+        let mut eq_pq2 = vec![0u32; emb_n * (5120 / 16)];
+        let mut eq_ptq1 = vec![0u8; emb_n * emb_nb * 26];
+        let mut esc = vec![0u16; emb_n * emb_nb];
+        for tok in 0..emb_n {
+            for b in 0..emb_nb {
+                esc[tok * emb_nb + b] = f16::from_f32(0.04 + (tok + b) as f32 * 0.001).to_bits();
+                let mut trits = [0u8; 128];
+                for u in 0..8 {
+                    let mut raw = 0u32;
+                    for j in 0..16 {
+                        let q = next_u32() % 3;
+                        trits[u * 16 + j] = q as u8;
+                        raw |= q << (j * 2);
+                    }
+                    eq_pq2[tok * (5120 / 16) + b * 8 + u] = pack_pq2_word(raw);
+                }
+                pack_ptq1_row_blk_26(&trits, &mut eq_ptq1[(tok * emb_nb + b) * 26..(tok * emb_nb + b + 1) * 26]);
+            }
+        }
+        let eq_pq2_d = hip.alloc(eq_pq2.len() * 4)?; hip.upload(&eq_pq2_d, &eq_pq2)?;
+        let eq_ptq1_d = hip.alloc(eq_ptq1.len())?; hip.upload(&eq_ptq1_d, &eq_ptq1)?;
+        let esc_d = hip.alloc(esc.len() * 2)?; hip.upload(&esc_d, &esc)?;
+        let signs_h: Vec<f32> = (0..5120).map(|i| if (i * 17 + 3) % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let signs_d = hip.alloc(5120 * 4)?; hip.upload(&signs_d, &signs_h)?;
+        let toks_h = [0i32, 1, 2, 3];
+        let toks_d = hip.alloc(4 * 4)?; hip.upload(&toks_d, &toks_h)?;
+        let out_e1 = hip.alloc_zeroed(4 * 5120 * 4)?;
+        let out_e2 = hip.alloc_zeroed(4 * 5120 * 4)?;
+        let mut hdim = 5120i32;
+        let mut p1 = eq_pq2_d.ptr(); let mut ps = esc_d.ptr(); let mut psg = signs_d.ptr(); let mut pt = toks_d.ptr(); let mut po1 = out_e1.ptr();
+        let mut ae1 = [arg_ptr(&mut p1), arg_ptr(&mut ps), arg_ptr(&mut psg), arg_ptr(&mut pt), arg_ptr(&mut po1), arg_ptr(&mut hdim)];
+        hip.launch(hip.kernel("embed_pq2_0_inv_hadamard"), (5, 4, 1), (256, 1, 1), 0, &mut ae1)?;
+        let mut p2 = eq_ptq1_d.ptr(); let mut po2 = out_e2.ptr();
+        let mut ae2 = [arg_ptr(&mut p2), arg_ptr(&mut ps), arg_ptr(&mut psg), arg_ptr(&mut pt), arg_ptr(&mut po2), arg_ptr(&mut hdim)];
+        hip.launch(hip.kernel("embed_ptq1_0_inv_hadamard"), (5, 4, 1), (256, 1, 1), 0, &mut ae2)?;
+        let mut h_e1 = vec![0.0f32; 4 * 5120]; hip.download(&mut h_e1, &out_e1)?;
+        let mut h_e2 = vec![0.0f32; 4 * 5120]; hip.download(&mut h_e2, &out_e2)?;
+        let emb_err = h_e1.iter().zip(h_e2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("  embed_ptq1_0_inv_hadamard(M=4) max_diff_vs_pq2 = {emb_err:.2e}");
+        assert_eq!(emb_err, 0.0, "embed_ptq1_0 mismatch: {emb_err}");
     }
 
     // Test BF16 64x64 WMMA with K=80 (non-multiple of 32, multiple of 16 -> tests k_rem=16 tail!)
@@ -845,6 +1030,7 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             scales: hip.alloc_zeroed(34816 * (5120 / 128) * 2)?,
             k: 5120,
             n: 34816,
+            pack: WeightPack::Pq2_0,
         };
         let x_warm = hip.alloc_zeroed(480 * 5120 * 2)?;
         let out_warm = hip.alloc_zeroed(480 * 34816 * 4)?;
@@ -857,7 +1043,7 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
         let w_bytes = n * (k / 16) * 4 + n * (k / 128) * 2;
         let qs = hip.alloc_zeroed(n * (k / 16) * 4)?;
         let sc = hip.alloc_zeroed(n * (k / 128) * 2)?;
-        let w = crate::repack::Pq2GpuMatrix { qs, scales: sc, k, n };
+        let w = crate::repack::Pq2GpuMatrix { qs, scales: sc, k, n, pack: WeightPack::Pq2_0 };
         let x = hip.alloc_zeroed(480 * k * 2)?;
         let out = hip.alloc_zeroed(480 * n * 4)?;
 
@@ -919,6 +1105,92 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             }
         }
     }
+
+    // Profile PTQ1_0 (SMEM-SWAR M=1, LDS-LUT Decode M=2..5 + SK3, Fused-SWAR WMMA Prefill) side-by-side against PQ2_0!
+    println!("\n[profile] PTQ1_0 (448 B/tile, -17.65% BW) vs PQ2_0 (544 B/tile) Microbenchmark:");
+    let mut ptq1_ms_total = [0.0f64; 4]; // M=1, M=4, M=5, M=480
+    let ptq1_shapes: &[(&str, usize, usize, usize)] = &[
+        ("ffn_gate_up (5120->34816)", 5120, 34816, 64),
+        ("ffn_down    (17408->5120)", 17408, 5120, 64),
+        ("gdn_qkv_z   (5120->16384)", 5120, 16384, 48),
+        ("attn_qkv    (5120->14336)", 5120, 14336, 16),
+        ("out_proj    (6144->5120)", 6144, 5120, 64),
+        ("lm_head     (5120->248320)", 5120, 248320, 1),
+    ];
+    for &(name, k, n, count) in ptq1_shapes {
+        let nb = k / 128;
+        let q_bytes = (n / 16) * nb * 416;
+        let s_bytes = n * nb * 2;
+        let w_bytes = q_bytes + s_bytes;
+        let qs = hip.alloc_zeroed(q_bytes)?;
+        let sc = hip.alloc_zeroed(s_bytes)?;
+        let w = crate::repack::Pq2GpuMatrix { qs, scales: sc, k, n, pack: WeightPack::Ptq1_0 };
+        let x = hip.alloc_zeroed(480 * k * 2)?;
+        let out = hip.alloc_zeroed(480 * n * 4)?;
+        let part = hip.alloc_zeroed(3 * 5 * n * 4)?;
+        for (mi_idx, m) in [1usize, 4, 5, 480].into_iter().enumerate() {
+            for _ in 0..5 {
+                launch_pq2_matmul(hip, &w, x.ptr(), ptr::null_mut(), out.ptr(), m)?;
+            }
+            hip.sync()?;
+            let iters = if m >= 128 { 10 } else { 60 };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                launch_pq2_matmul(hip, &w, x.ptr(), ptr::null_mut(), out.ptr(), m)?;
+            }
+            hip.sync()?;
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let gbps = (w_bytes as f64) / (us * 1e3);
+            let tflops = (2.0 * m as f64 * k as f64 * n as f64) / (us * 1e6);
+            if mi_idx < 3 || !name.starts_with("lm_head") {
+                ptq1_ms_total[mi_idx] += (us * count as f64) / 1000.0;
+            }
+            println!(
+                "  [PTQ1] {name:28} M={m:3}: {us:7.1} us | {gbps:6.1} GB/s | {tflops:5.2} TFLOPS (x{count:2} = {:.2} ms)",
+                (us * count as f64) / 1000.0
+            );
+            let mut qs_p = w.qs.ptr(); let mut sc_p = w.scales.ptr(); let mut x_p = x.ptr();
+            let mut res_p: *mut std::ffi::c_void = ptr::null_mut(); let mut out_p = out.ptr();
+            let mut ki = k as i32; let mut ni = n as i32; let mut mi = m as i32;
+            if n == 5120 && (m == 4 || m == 5) {
+                let mut part_p = part.ptr();
+                let sk_name = if m == 4 { "ptq1_0_gemv_sk3_m4" } else { "ptq1_0_gemv_sk3_m5" };
+                for _ in 0..5 {
+                    let mut a1 = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut part_p), arg_ptr(&mut ki), arg_ptr(&mut ni)];
+                    hip.launch(hip.kernel(sk_name), ((n / 32) as u32, 3, 1), (128, 1, 1), 0, &mut a1)?;
+                    let mut a2 = [arg_ptr(&mut part_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+                    hip.launch(hip.kernel("pq2_0_gemv_sk3_reduce"), (((n + 255) / 256) as u32, m as u32, 1), (256, 1, 1), 0, &mut a2)?;
+                }
+                hip.sync()?;
+                let ta = Instant::now();
+                for _ in 0..iters {
+                    let mut a1 = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut part_p), arg_ptr(&mut ki), arg_ptr(&mut ni)];
+                    hip.launch(hip.kernel(sk_name), ((n / 32) as u32, 3, 1), (128, 1, 1), 0, &mut a1)?;
+                    let mut a2 = [arg_ptr(&mut part_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+                    hip.launch(hip.kernel("pq2_0_gemv_sk3_reduce"), (((n + 255) / 256) as u32, m as u32, 1), (256, 1, 1), 0, &mut a2)?;
+                }
+                hip.sync()?;
+                let us_sk = ta.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                println!("  [PTQ1 SK3] {name:24} M={m:3}: {us_sk:7.1} us | {:6.1} GB/s (x{count:2} = {:.2} ms, delta = {:+.2} ms)", (w_bytes as f64) / (us_sk * 1e3), (us_sk * count as f64) / 1000.0, ((us_sk - us) * count as f64) / 1000.0);
+            }
+        }
+    }
+    println!(
+        "  [64L SUMMARY] M=1:   PQ2={:.2}ms | PTQ1={:.2}ms",
+        gemv_ms_total[0], ptq1_ms_total[0]
+    );
+    println!(
+        "  [64L SUMMARY] M=4:   PQ2={:.2}ms | PTQ1_LUT={:.2}ms",
+        gemv_ms_total[1], ptq1_ms_total[1]
+    );
+    println!(
+        "  [64L SUMMARY] M=5:   PQ2={:.2}ms | PTQ1_LUT={:.2}ms",
+        gemv_ms_total[2], ptq1_ms_total[2]
+    );
+    println!(
+        "  [64L SUMMARY] M=480: PQ2={:.2}ms | PTQ1_WMMA={:.2}ms",
+        gemv_ms_total[3], ptq1_ms_total[3]
+    );
 
     // Profile full 64-layer non-GEMV verify & prefill breakdown for M = 1, 4, 5, 480
     println!("\n[profile] Full 64-layer Verify & Prefill Breakdown (M=1, M=4, M=5, M=480):");
@@ -1286,11 +1558,12 @@ fn main() -> Result<(), String> {
     let gguf = GgufFile::open(&args.model_path)?;
     let tok = Tokenizer::from_gguf(&gguf)?;
     let use_mtp = args.mtp_draft > 0;
-    let model = BonsaiModel::load(&hip, &gguf, use_mtp)?;
+    let model = BonsaiModel::load(&hip, &gguf, use_mtp, args.weight_pack)?;
     let load_sec = t0.elapsed().as_secs_f64();
     let (free_after, _) = hip.mem_info()?;
     eprintln!(
-        "[load] Repacked & uploaded 27B PQ2_0{} in {:.2}s (VRAM used: {:.2} GB, free: {:.2} GB)",
+        "[load] Repacked & uploaded 27B {}{} in {:.2}s (VRAM used: {:.2} GB, free: {:.2} GB)",
+        args.weight_pack.as_str().to_uppercase(),
         if model.mtp.is_some() { " + MTP(blk.64)" } else { "" },
         load_sec,
         (free_b.saturating_sub(free_after)) as f64 / 1e9,

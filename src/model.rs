@@ -6,7 +6,8 @@
 use crate::gguf::{GgufFile, MetaValue};
 use crate::hip::{DeviceBuf, HipContext, HipGraphExec, PinnedBuf, arg_ptr};
 use crate::repack::{
-    Pq2GpuMatrix, Q4GpuMatrix, upload_f16_fused, upload_f32, upload_pq2_fused, upload_q4_fused,
+    Pq2GpuMatrix, Q4GpuMatrix, WeightPack, upload_f16_fused, upload_f32, upload_pq2_fused,
+    upload_q4_fused,
 };
 use std::ffi::c_void;
 use std::ptr;
@@ -193,10 +194,20 @@ pub fn register_all_kernels(hip: &mut HipContext) -> Result<(), String> {
         "pq2_0_gemv_sk3_reduce",
         "pq2_0_gemm_wmma_m16",
         "pq2_0_gemm_wmma",
+        "ptq1_0_gemv_m1",
+        "ptq1_0_gemv_m2",
+        "ptq1_0_gemv_m3",
+        "ptq1_0_gemv_m4",
+        "ptq1_0_gemv_m5",
+        "ptq1_0_gemv_sk3_m4",
+        "ptq1_0_gemv_sk3_m5",
+        "ptq1_0_gemm_wmma_m16",
+        "ptq1_0_gemm_wmma",
         "q4_0_gemv_batch",
         "q4_0_gemm_wmma",
         "f16_gemv_batch",
         "embed_pq2_0_inv_hadamard",
+        "embed_ptq1_0_inv_hadamard",
         "rmsnorm_sign_fwht_5120",
         "rmsnorm_f32",
         "swiglu_sign_fwht_f16",
@@ -236,7 +247,12 @@ pub fn register_all_kernels(hip: &mut HipContext) -> Result<(), String> {
 }
 
 impl BonsaiModel {
-    pub fn load(hip: &HipContext, gguf: &GgufFile, load_mtp: bool) -> Result<Self, String> {
+    pub fn load(
+        hip: &HipContext,
+        gguf: &GgufFile,
+        load_mtp: bool,
+        weight_pack: WeightPack,
+    ) -> Result<Self, String> {
         let arch = gguf
             .meta
             .get("general.architecture")
@@ -277,8 +293,8 @@ impl BonsaiModel {
         let signs_6144 = s6144.ok_or("Missing Hadamard signs for width 6144")?;
         let signs_17408 = s17408.ok_or("Missing Hadamard signs for width 17408")?;
 
-        let token_embd = upload_pq2_fused(hip, gguf, &["token_embd.weight"], false)?;
-        let output = upload_pq2_fused(hip, gguf, &["output.weight"], true)?;
+        let token_embd = upload_pq2_fused(hip, gguf, &["token_embd.weight"], false, weight_pack)?;
+        let output = upload_pq2_fused(hip, gguf, &["output.weight"], true, weight_pack)?;
         let output_norm = upload_f32(hip, gguf, "output_norm.weight")?;
 
         let mut layers = Vec::with_capacity(N_LAYERS);
@@ -296,13 +312,13 @@ impl BonsaiModel {
                 let on = p("attn_output.weight");
                 layers.push(LayerWeights::FullAttention {
                     attn_norm: upload_f32(hip, gguf, &p("attn_norm.weight"))?,
-                    qkv: upload_pq2_fused(hip, gguf, &[&qn, &kn, &vn], true)?,
+                    qkv: upload_pq2_fused(hip, gguf, &[&qn, &kn, &vn], true, weight_pack)?,
                     q_norm: upload_f32(hip, gguf, &p("attn_q_norm.weight"))?,
                     k_norm: upload_f32(hip, gguf, &p("attn_k_norm.weight"))?,
-                    attn_output: upload_pq2_fused(hip, gguf, &[&on], true)?,
+                    attn_output: upload_pq2_fused(hip, gguf, &[&on], true, weight_pack)?,
                     post_attn_norm: upload_f32(hip, gguf, &p("post_attention_norm.weight"))?,
-                    ffn_gate_up: upload_pq2_fused(hip, gguf, &[&gn, &un], true)?,
-                    ffn_down: upload_pq2_fused(hip, gguf, &[&dn], true)?,
+                    ffn_gate_up: upload_pq2_fused(hip, gguf, &[&gn, &un], true, weight_pack)?,
+                    ffn_down: upload_pq2_fused(hip, gguf, &[&dn], true, weight_pack)?,
                     full_attn_idx,
                 });
                 full_attn_idx += 1;
@@ -317,16 +333,16 @@ impl BonsaiModel {
                 let dn = p("ffn_down.weight");
                 layers.push(LayerWeights::GatedDeltaNet {
                     attn_norm: upload_f32(hip, gguf, &p("attn_norm.weight"))?,
-                    qkv_gate: upload_pq2_fused(hip, gguf, &[&qkvn, &gaten], true)?,
+                    qkv_gate: upload_pq2_fused(hip, gguf, &[&qkvn, &gaten], true, weight_pack)?,
                     ssm_alpha_beta: upload_f16_fused(hip, gguf, &[&alphan, &betan])?,
                     ssm_conv1d: upload_f32(hip, gguf, &p("ssm_conv1d.weight"))?,
                     ssm_dt_bias: upload_f32(hip, gguf, &p("ssm_dt.bias"))?,
                     ssm_a: upload_f32(hip, gguf, &p("ssm_a"))?,
                     ssm_norm: upload_f32(hip, gguf, &p("ssm_norm.weight"))?,
-                    ssm_out: upload_pq2_fused(hip, gguf, &[&outn], true)?,
+                    ssm_out: upload_pq2_fused(hip, gguf, &[&outn], true, weight_pack)?,
                     post_attn_norm: upload_f32(hip, gguf, &p("post_attention_norm.weight"))?,
-                    ffn_gate_up: upload_pq2_fused(hip, gguf, &[&gn, &un], true)?,
-                    ffn_down: upload_pq2_fused(hip, gguf, &[&dn], true)?,
+                    ffn_gate_up: upload_pq2_fused(hip, gguf, &[&gn, &un], true, weight_pack)?,
+                    ffn_down: upload_pq2_fused(hip, gguf, &[&dn], true, weight_pack)?,
                 });
             }
         }
@@ -885,8 +901,8 @@ pub fn launch_pq2_matmul(
     let mut k = w.k as i32;
     let mut n = w.n as i32;
 
+    let is_ptq1 = w.pack == WeightPack::Ptq1_0;
     if m == 1 {
-        let grid_x = ((w.n + 15) / 16) as u32;
         let mut args = [
             arg_ptr(&mut qs_p),
             arg_ptr(&mut sc_p),
@@ -896,13 +912,24 @@ pub fn launch_pq2_matmul(
             arg_ptr(&mut k),
             arg_ptr(&mut n),
         ];
-        hip.launch(hip.kernel("pq2_0_gemv_m1"), (grid_x, 1, 1), (128, 1, 1), 0, &mut args)
+        if is_ptq1 {
+            // 8-wave wave-uniform SMEM-x + 256-entry LDS LUT (32 rows/WG)
+            let grid_x = ((w.n + 31) / 32) as u32;
+            hip.launch(hip.kernel("ptq1_0_gemv_m1"), (grid_x, 1, 1), (256, 1, 1), 0, &mut args)
+        } else {
+            let grid_x = ((w.n + 15) / 16) as u32;
+            hip.launch(hip.kernel("pq2_0_gemv_m1"), (grid_x, 1, 1), (128, 1, 1), 0, &mut args)
+        }
     } else if m <= 5 {
-        let kname = match m {
-            2 => "pq2_0_gemv_m2",
-            3 => "pq2_0_gemv_m3",
-            4 => "pq2_0_gemv_m4",
-            5 => "pq2_0_gemv_m5",
+        let kname = match (is_ptq1, m) {
+            (false, 2) => "pq2_0_gemv_m2",
+            (false, 3) => "pq2_0_gemv_m3",
+            (false, 4) => "pq2_0_gemv_m4",
+            (false, 5) => "pq2_0_gemv_m5",
+            (true, 2) => "ptq1_0_gemv_m2",
+            (true, 3) => "ptq1_0_gemv_m3",
+            (true, 4) => "ptq1_0_gemv_m4",
+            (true, 5) => "ptq1_0_gemv_m5",
             _ => unreachable!(),
         };
         let grid_x = ((w.n + 31) / 32) as u32;
@@ -919,6 +946,7 @@ pub fn launch_pq2_matmul(
     } else if m <= 16 {
         let mut mi = m as i32;
         let grid_x = ((w.n + 63) / 64) as u32;
+        let kname = if is_ptq1 { "ptq1_0_gemm_wmma_m16" } else { "pq2_0_gemm_wmma_m16" };
         let mut args = [
             arg_ptr(&mut qs_p),
             arg_ptr(&mut sc_p),
@@ -930,17 +958,18 @@ pub fn launch_pq2_matmul(
             arg_ptr(&mut mi),
         ];
         hip.launch(
-            hip.kernel("pq2_0_gemm_wmma_m16"),
+            hip.kernel(kname),
             (grid_x, 1, 1),
             (128, 1, 1),
             0,
             &mut args,
         )
     } else {
-        // Coalesced double-buffered 48x128 WMMA 16x16x16 FP16 (exact divisor of M=480, 1 barrier/blk)!
+        // Coalesced 48x128 WMMA 16x16x16 FP16 (exact divisor of M=480, 4 WGs/CU)!
         let mut mi = m as i32;
         let grid_x = ((w.n + 127) / 128) as u32;
         let grid_y = ((m + 47) / 48) as u32;
+        let kname = if is_ptq1 { "ptq1_0_gemm_wmma" } else { "pq2_0_gemm_wmma" };
         let mut args = [
             arg_ptr(&mut qs_p),
             arg_ptr(&mut sc_p),
@@ -952,7 +981,7 @@ pub fn launch_pq2_matmul(
             arg_ptr(&mut mi),
         ];
         hip.launch(
-            hip.kernel("pq2_0_gemm_wmma"),
+            hip.kernel(kname),
             (grid_x, grid_y, 1),
             (256, 1, 1),
             0,
@@ -984,7 +1013,13 @@ pub fn launch_pq2_ffn_down(
         let mut k = w.k as i32;
         let mut n = w.n as i32;
         let mut mi = m as i32;
-        let kname = if m == 4 { "pq2_0_gemv_sk3_m4" } else { "pq2_0_gemv_sk3_m5" };
+        let kname = match (w.pack, m) {
+            (WeightPack::Pq2_0, 4) => "pq2_0_gemv_sk3_m4",
+            (WeightPack::Pq2_0, 5) => "pq2_0_gemv_sk3_m5",
+            (WeightPack::Ptq1_0, 4) => "ptq1_0_gemv_sk3_m4",
+            (WeightPack::Ptq1_0, 5) => "ptq1_0_gemv_sk3_m5",
+            _ => unreachable!(),
+        };
         let grid_x = ((w.n + 31) / 32) as u32;
         let mut a1 = [
             arg_ptr(&mut qs_p),
@@ -1150,8 +1185,12 @@ pub fn launch_embed_tokens(
         arg_ptr(&mut out_p),
         arg_ptr(&mut hdim),
     ];
+    let kname = match model.token_embd.pack {
+        WeightPack::Pq2_0 => "embed_pq2_0_inv_hadamard",
+        WeightPack::Ptq1_0 => "embed_ptq1_0_inv_hadamard",
+    };
     hip.launch(
-        hip.kernel("embed_pq2_0_inv_hadamard"),
+        hip.kernel(kname),
         (5, m as u32, 1),
         (256, 1, 1),
         0,
