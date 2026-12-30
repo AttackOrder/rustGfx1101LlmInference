@@ -6,8 +6,10 @@
 use crate::gguf::{GgufFile, MetaValue};
 use crate::hip::{DeviceBuf, HipContext, HipGraphExec, PinnedBuf, arg_ptr};
 use crate::repack::{
-    Pq2GpuMatrix, Q4GpuMatrix, upload_f16_fused, upload_f32, upload_pq2_fused, upload_q4_fused,
+    Pq2GpuMatrix, Q4GpuMatrix, WeightPack, upload_f16_fused, upload_f32, upload_pq2_fused,
+    upload_q4_fused,
 };
+use crate::sampler::{PRESENCE_BITMAP_WORDS, SamplerConfig};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -26,8 +28,62 @@ pub const SSM_CONV_DIM: usize = 10240;
 pub const SSM_CONV_K: usize = 4;
 pub const FULL_ATTN_INTERVAL: usize = 4;
 pub const RMS_EPS: f32 = 1e-6;
-pub const MAX_MTP_DRAFT: usize = 4; // max verify batch = 1 + MAX_MTP_DRAFT = 5
+pub const MAX_MTP_DRAFT: usize = 6; // max verify batch = 1 + MAX_MTP_DRAFT = 7
 pub const TOPK_GPU: usize = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SamplingParamsDev {
+    pub inv_temp: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub presence_penalty: f32,
+    pub top_k: i32,
+    pub seed_lo: u32,
+    pub seed_hi: u32,
+    pub counter_base: u32,
+}
+
+impl SamplingParamsDev {
+    pub fn from_config(cfg: &SamplerConfig, counter_base: u32) -> Self {
+        let seed = if cfg.seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { cfg.seed };
+        Self {
+            inv_temp: if cfg.temperature > 1e-6 { 1.0 / cfg.temperature } else { 0.0 },
+            top_p: cfg.top_p,
+            min_p: cfg.min_p,
+            presence_penalty: cfg.presence_penalty,
+            top_k: cfg.top_k.clamp(1, TOPK_GPU) as i32,
+            seed_lo: seed as u32,
+            seed_hi: (seed >> 32) as u32,
+            counter_base,
+        }
+    }
+}
+
+pub struct MtpDraftResult {
+    pub tokens: Vec<u32>,
+    pub p_max: Vec<f32>,
+    pub q_chosen: Vec<f32>,
+    pub q_probs: Vec<Vec<(u32, f32)>>,
+}
+
+/// Confidence-gated Stage 2 draft extension count (+0, +1 -> M=5, +2 -> M=6, +3 -> M=7)
+/// based on Stage 1's 3-step cumulative confidence `cum_p3 = c0 * c1 * c2`.
+/// Calibrated to gfx1101 marginal verify cost (M=5: +13%, M=6: +29%, M=7: +52%) so extensions
+/// boost high-confidence code/edits without regressing medium/low-acceptance prose.
+#[inline]
+pub fn choose_stage2_ext(max_verify_m: usize, avail_after_3: usize, cum_p3: f32) -> usize {
+    let max_ext = max_verify_m.saturating_sub(4).min(3).min(avail_after_3);
+    if max_ext >= 3 && cum_p3 >= 0.97 {
+        3
+    } else if max_ext >= 2 && cum_p3 >= 0.92 {
+        2
+    } else if max_ext >= 1 && cum_p3 >= 0.72 {
+        1
+    } else {
+        0
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogitTail {
@@ -147,6 +203,19 @@ pub struct BonsaiState {
     pub topk_vals_dev: DeviceBuf,
     pub topk_ids_dev: DeviceBuf,
 
+    // GPU stochastic sampling, presence penalty, and chained MTP draft buffers
+    pub presence_bitmap_dev: DeviceBuf, // [PRESENCE_BITMAP_WORDS] u32 (31 KB)
+    pub sampling_params_dev: DeviceBuf, // SamplingParamsDev (32 B)
+    pub spec_tokens_dev: DeviceBuf,     // [8] i32 temporary round draft tokens
+    pub mtp_chain_tok_dev: DeviceBuf,   // [1] i32 on-device chained next draft token
+    pub mtp_chain_pos_dev: DeviceBuf,   // [MAX_MTP_DRAFT * 3] i32 pre-staged chain 3D positions
+    pub draft_out_tokens_dev: DeviceBuf, // [MAX_MTP_DRAFT] i32
+    pub draft_out_pmax_dev: DeviceBuf,   // [MAX_MTP_DRAFT] f32
+    pub draft_out_qchosen_dev: DeviceBuf, // [MAX_MTP_DRAFT] f32
+    pub draft_q_probs_dev: DeviceBuf,    // [MAX_MTP_DRAFT * TOPK_GPU] f32
+    pub draft_q_ids_dev: DeviceBuf,      // [MAX_MTP_DRAFT * TOPK_GPU] i32
+    pub draft_q_len_dev: DeviceBuf,      // [MAX_MTP_DRAFT] i32
+
     // MTP scratch (sized for max_batch so prompt catch-up works in one batch!)
     pub mtp_e: DeviceBuf,
     pub mtp_enorm: DeviceBuf,
@@ -167,16 +236,27 @@ pub struct BonsaiState {
     pub graph_verify_batch_topk32: [[[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT]; 2],
     pub graph_verify_batch_logits: [[[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT]; 2],
     pub graph_gdn_replay: [[Option<HipGraphExec>; MAX_MTP_DRAFT]; 2],
-    pub graph_mtp_draft_m1: [Option<HipGraphExec>; 4], // chained m=1 draft from mtp_h_out (Argmax)
-    pub graph_mtp_draft_m1_topk32: [Option<HipGraphExec>; 4], // chained m=1 draft from mtp_h_out (TopK32)
-    pub graph_mtp_lead: [[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT + 1], // m=1..=5 lead from mtp_h_saved (Argmax)
-    pub graph_mtp_lead_topk32: [[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT + 1], // m=1..=5 lead from mtp_h_saved (TopK32)
+    pub graph_mtp_draft_m1: [Option<HipGraphExec>; 4], // single m=1 draft from mtp_h_out (for --mtp 1/2)
+    pub graph_mtp_draft_m1_topk32: [Option<HipGraphExec>; 4],
+    pub graph_mtp_lead: [[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT + 1],
+    pub graph_mtp_lead_topk32: [[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT + 1],
+    // Two-stage chained static draft HIP Graphs (eliminates 3x WDDM sync/DMA per round!)
+    pub graph_mtp_stage1_greedy: [[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT + 1], // 3 chained drafts, n_lead=1..=7
+    pub graph_mtp_stage1_topk32: [[Option<HipGraphExec>; 4]; MAX_MTP_DRAFT + 1],
+    pub graph_mtp_stage2_greedy: [[Option<HipGraphExec>; 4]; 3], // +1, +2, +3 chained extension steps
+    pub graph_mtp_stage2_topk32: [[Option<HipGraphExec>; 4]; 3],
 
     // Pinned host staging
     pub host_argmax: PinnedBuf,
     pub host_topk_vals: PinnedBuf,
     pub host_topk_ids: PinnedBuf,
-    pub host_small_in: PinnedBuf, // [16] i32 for fast async token/pos/kv_pos upload
+    pub host_small_in: PinnedBuf, // [128] i32 for fast async token/pos/kv_pos/params upload
+    pub host_draft_tokens: PinnedBuf,
+    pub host_draft_pmax: PinnedBuf,
+    pub host_draft_qchosen: PinnedBuf,
+    pub host_draft_q_probs: PinnedBuf,
+    pub host_draft_q_ids: PinnedBuf,
+    pub host_draft_q_len: PinnedBuf,
     pub host_logits: Vec<f32>,
     pub host_logits_batch: Vec<f32>,
 }
@@ -193,10 +273,24 @@ pub fn register_all_kernels(hip: &mut HipContext) -> Result<(), String> {
         "pq2_0_gemv_sk3_reduce",
         "pq2_0_gemm_wmma_m16",
         "pq2_0_gemm_wmma",
+        "ptq1_0_gemv_m1",
+        "ptq1_0_gemv_m2",
+        "ptq1_0_gemv_m3",
+        "ptq1_0_gemv_m4",
+        "ptq1_0_gemv_m5",
+        "ptq1_0_gemv_m6",
+        "ptq1_0_gemv_m7",
+        "ptq1_0_gemv_sk3_m4",
+        "ptq1_0_gemv_sk3_m5",
+        "ptq1_0_gemv_sk3_m6",
+        "ptq1_0_gemv_sk3_m7",
+        "ptq1_0_gemm_wmma_m16",
+        "ptq1_0_gemm_wmma",
         "q4_0_gemv_batch",
         "q4_0_gemm_wmma",
         "f16_gemv_batch",
         "embed_pq2_0_inv_hadamard",
+        "embed_ptq1_0_inv_hadamard",
         "rmsnorm_sign_fwht_5120",
         "rmsnorm_f32",
         "swiglu_sign_fwht_f16",
@@ -218,13 +312,17 @@ pub fn register_all_kernels(hip: &mut HipContext) -> Result<(), String> {
         "full_attn_gqa_splitk",
         "full_attn_gqa_splitk_wmma_g1",
         "full_attn_gqa_splitk_wmma_g2",
+        "full_attn_gqa_splitk_wmma_g3",
         "full_attn_gqa_splitk_reduce",
         "full_attn_flash_prefill_q8",
         "full_attn_flash_prefill_q8_splitk",
         "full_attn_flash_prefill_splitk_reduce",
         "concat_2_5120",
         "argmax_vocab_f32",
+        "argmax_vocab_draft_f32",
+        "presence_bitmap_set_tokens",
         "topk32_vocab_f32",
+        "topk32_sample_draft_step_f32",
         "bf16_gemm_wmma",
         "vit_layernorm_f32",
         "vit_rope_2d_qkv",
@@ -236,7 +334,12 @@ pub fn register_all_kernels(hip: &mut HipContext) -> Result<(), String> {
 }
 
 impl BonsaiModel {
-    pub fn load(hip: &HipContext, gguf: &GgufFile, load_mtp: bool) -> Result<Self, String> {
+    pub fn load(
+        hip: &HipContext,
+        gguf: &GgufFile,
+        load_mtp: bool,
+        weight_pack: WeightPack,
+    ) -> Result<Self, String> {
         let arch = gguf
             .meta
             .get("general.architecture")
@@ -277,8 +380,8 @@ impl BonsaiModel {
         let signs_6144 = s6144.ok_or("Missing Hadamard signs for width 6144")?;
         let signs_17408 = s17408.ok_or("Missing Hadamard signs for width 17408")?;
 
-        let token_embd = upload_pq2_fused(hip, gguf, &["token_embd.weight"], false)?;
-        let output = upload_pq2_fused(hip, gguf, &["output.weight"], true)?;
+        let token_embd = upload_pq2_fused(hip, gguf, &["token_embd.weight"], false, weight_pack)?;
+        let output = upload_pq2_fused(hip, gguf, &["output.weight"], true, weight_pack)?;
         let output_norm = upload_f32(hip, gguf, "output_norm.weight")?;
 
         let mut layers = Vec::with_capacity(N_LAYERS);
@@ -296,13 +399,13 @@ impl BonsaiModel {
                 let on = p("attn_output.weight");
                 layers.push(LayerWeights::FullAttention {
                     attn_norm: upload_f32(hip, gguf, &p("attn_norm.weight"))?,
-                    qkv: upload_pq2_fused(hip, gguf, &[&qn, &kn, &vn], true)?,
+                    qkv: upload_pq2_fused(hip, gguf, &[&qn, &kn, &vn], true, weight_pack)?,
                     q_norm: upload_f32(hip, gguf, &p("attn_q_norm.weight"))?,
                     k_norm: upload_f32(hip, gguf, &p("attn_k_norm.weight"))?,
-                    attn_output: upload_pq2_fused(hip, gguf, &[&on], true)?,
+                    attn_output: upload_pq2_fused(hip, gguf, &[&on], true, weight_pack)?,
                     post_attn_norm: upload_f32(hip, gguf, &p("post_attention_norm.weight"))?,
-                    ffn_gate_up: upload_pq2_fused(hip, gguf, &[&gn, &un], true)?,
-                    ffn_down: upload_pq2_fused(hip, gguf, &[&dn], true)?,
+                    ffn_gate_up: upload_pq2_fused(hip, gguf, &[&gn, &un], true, weight_pack)?,
+                    ffn_down: upload_pq2_fused(hip, gguf, &[&dn], true, weight_pack)?,
                     full_attn_idx,
                 });
                 full_attn_idx += 1;
@@ -317,16 +420,16 @@ impl BonsaiModel {
                 let dn = p("ffn_down.weight");
                 layers.push(LayerWeights::GatedDeltaNet {
                     attn_norm: upload_f32(hip, gguf, &p("attn_norm.weight"))?,
-                    qkv_gate: upload_pq2_fused(hip, gguf, &[&qkvn, &gaten], true)?,
+                    qkv_gate: upload_pq2_fused(hip, gguf, &[&qkvn, &gaten], true, weight_pack)?,
                     ssm_alpha_beta: upload_f16_fused(hip, gguf, &[&alphan, &betan])?,
                     ssm_conv1d: upload_f32(hip, gguf, &p("ssm_conv1d.weight"))?,
                     ssm_dt_bias: upload_f32(hip, gguf, &p("ssm_dt.bias"))?,
                     ssm_a: upload_f32(hip, gguf, &p("ssm_a"))?,
                     ssm_norm: upload_f32(hip, gguf, &p("ssm_norm.weight"))?,
-                    ssm_out: upload_pq2_fused(hip, gguf, &[&outn], true)?,
+                    ssm_out: upload_pq2_fused(hip, gguf, &[&outn], true, weight_pack)?,
                     post_attn_norm: upload_f32(hip, gguf, &p("post_attention_norm.weight"))?,
-                    ffn_gate_up: upload_pq2_fused(hip, gguf, &[&gn, &un], true)?,
-                    ffn_down: upload_pq2_fused(hip, gguf, &[&dn], true)?,
+                    ffn_gate_up: upload_pq2_fused(hip, gguf, &[&gn, &un], true, weight_pack)?,
+                    ffn_down: upload_pq2_fused(hip, gguf, &[&dn], true, weight_pack)?,
                 });
             }
         }
@@ -406,8 +509,8 @@ impl BonsaiState {
         let conv_bytes = SSM_CONV_DIM * (SSM_CONV_K - 1) * 4;
         let ssm_bytes = SSM_DT_RANK * SSM_STATE_SIZE * SSM_STATE_SIZE * if fp32_ssm { 4 } else { 2 };
         let ssm_scale_bytes = SSM_DT_RANK * SSM_STATE_SIZE * 4; // per-row FP32 scale for S = c*U
-        let snap_slots = MAX_MTP_DRAFT + 1;
         let alloc_snaps = enable_mtp || enable_gdn_snaps;
+        let snap_slots = if alloc_snaps { MAX_MTP_DRAFT + 1 } else { 1 };
 
         let mut gdn_conv_states = Vec::with_capacity(n_gdn);
         let mut gdn_ssm_states = Vec::with_capacity(n_gdn);
@@ -499,6 +602,17 @@ impl BonsaiState {
             argmax_dev: hip.alloc(snap_slots * 4)?,
             topk_vals_dev: hip.alloc(snap_slots * TOPK_GPU * 4)?,
             topk_ids_dev: hip.alloc(snap_slots * TOPK_GPU * 4)?,
+            presence_bitmap_dev: hip.alloc_zeroed(PRESENCE_BITMAP_WORDS * 4)?,
+            sampling_params_dev: hip.alloc_zeroed(std::mem::size_of::<SamplingParamsDev>().max(64))?,
+            spec_tokens_dev: hip.alloc_zeroed(8 * 4)?,
+            mtp_chain_tok_dev: hip.alloc_zeroed(16)?,
+            mtp_chain_pos_dev: hip.alloc_zeroed(MAX_MTP_DRAFT * 3 * 4)?,
+            draft_out_tokens_dev: hip.alloc_zeroed(MAX_MTP_DRAFT * 4)?,
+            draft_out_pmax_dev: hip.alloc_zeroed(MAX_MTP_DRAFT * 4)?,
+            draft_out_qchosen_dev: hip.alloc_zeroed(MAX_MTP_DRAFT * 4)?,
+            draft_q_probs_dev: hip.alloc_zeroed(MAX_MTP_DRAFT * TOPK_GPU * 4)?,
+            draft_q_ids_dev: hip.alloc_zeroed(MAX_MTP_DRAFT * TOPK_GPU * 4)?,
+            draft_q_len_dev: hip.alloc_zeroed(MAX_MTP_DRAFT * 4)?,
             mtp_e: hip.alloc(mtp_mb * N_EMBD * 4)?,
             mtp_enorm: hip.alloc(mtp_mb * N_EMBD * 4)?,
             mtp_hnorm: hip.alloc(mtp_mb * N_EMBD * 4)?,
@@ -524,10 +638,20 @@ impl BonsaiState {
             graph_mtp_draft_m1_topk32: [None, None, None, None],
             graph_mtp_lead: std::array::from_fn(|_| [None, None, None, None]),
             graph_mtp_lead_topk32: std::array::from_fn(|_| [None, None, None, None]),
+            graph_mtp_stage1_greedy: std::array::from_fn(|_| [None, None, None, None]),
+            graph_mtp_stage1_topk32: std::array::from_fn(|_| [None, None, None, None]),
+            graph_mtp_stage2_greedy: std::array::from_fn(|_| [None, None, None, None]),
+            graph_mtp_stage2_topk32: std::array::from_fn(|_| [None, None, None, None]),
             host_argmax: hip.alloc_pinned(snap_slots * 4)?,
             host_topk_vals: hip.alloc_pinned(snap_slots * TOPK_GPU * 4)?,
             host_topk_ids: hip.alloc_pinned(snap_slots * TOPK_GPU * 4)?,
-            host_small_in: hip.alloc_pinned(128)?,
+            host_small_in: hip.alloc_pinned(512)?,
+            host_draft_tokens: hip.alloc_pinned(MAX_MTP_DRAFT * 4)?,
+            host_draft_pmax: hip.alloc_pinned(MAX_MTP_DRAFT * 4)?,
+            host_draft_qchosen: hip.alloc_pinned(MAX_MTP_DRAFT * 4)?,
+            host_draft_q_probs: hip.alloc_pinned(MAX_MTP_DRAFT * TOPK_GPU * 4)?,
+            host_draft_q_ids: hip.alloc_pinned(MAX_MTP_DRAFT * TOPK_GPU * 4)?,
+            host_draft_q_len: hip.alloc_pinned(MAX_MTP_DRAFT * 4)?,
             host_logits: vec![0.0f32; N_VOCAB],
             host_logits_batch: vec![0.0f32; snap_slots * N_VOCAB],
         })
@@ -615,7 +739,65 @@ impl BonsaiState {
         }
     }
 
-    /// Pre-capture hot decode / verify / MTP / GDN-replay HIP Graphs at server startup so
+    /// Reset committed presence bitmap on GPU (at start of each generation request).
+    pub fn reset_presence_bitmap(&self, hip: &HipContext) -> Result<(), String> {
+        hip.memset(&self.presence_bitmap_dev, 0)
+    }
+
+    /// Commit 1..=7 accepted/emitted tokens into GPU `presence_bitmap_dev` (zero H2D DMA!).
+    pub fn commit_presence_tokens(&self, hip: &HipContext, toks: &[u32]) -> Result<(), String> {
+        if toks.is_empty() {
+            return Ok(());
+        }
+        for chunk in toks.chunks(7) {
+            let mut t = [-1i32; 7];
+            for (i, &id) in chunk.iter().enumerate() {
+                t[i] = id as i32;
+            }
+            let mut bp = self.presence_bitmap_dev.ptr();
+            let mut t0 = t[0];
+            let mut t1 = t[1];
+            let mut t2 = t[2];
+            let mut t3 = t[3];
+            let mut t4 = t[4];
+            let mut t5 = t[5];
+            let mut t6 = t[6];
+            let mut cnt = chunk.len() as i32;
+            let mut args = [
+                arg_ptr(&mut bp),
+                arg_ptr(&mut t0),
+                arg_ptr(&mut t1),
+                arg_ptr(&mut t2),
+                arg_ptr(&mut t3),
+                arg_ptr(&mut t4),
+                arg_ptr(&mut t5),
+                arg_ptr(&mut t6),
+                arg_ptr(&mut cnt),
+            ];
+            hip.launch(
+                hip.kernel("presence_bitmap_set_tokens"),
+                (1, 1, 1),
+                (32, 1, 1),
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Upload current `SamplingParamsDev` into `self.sampling_params_dev` via pinned staging.
+    pub fn upload_sampling_params(
+        &mut self,
+        hip: &HipContext,
+        params: &SamplingParamsDev,
+    ) -> Result<(), String> {
+        let p = self.host_small_in.as_mut_slice::<SamplingParamsDev>(4);
+        p[3] = *params;
+        let ps = self.host_small_in.as_slice::<SamplingParamsDev>(4);
+        hip.upload_async(&self.sampling_params_dev, &ps[3..4])
+    }
+
+    /// Pre-capture hot decode / verify / Stage 1+2 MTP / GDN-replay HIP Graphs at server startup so
     /// the first live request (and first request crossing each Split-K tier) pays zero
     /// graph-capture stalls during timed token generation.
     pub fn prewarm_graphs(
@@ -623,6 +805,7 @@ impl BonsaiState {
         hip: &HipContext,
         model: &BonsaiModel,
         active_mtp: usize,
+        max_verify_m: usize,
         active_lookup: usize,
     ) -> Result<usize, String> {
         let mut count = 0usize;
@@ -633,15 +816,15 @@ impl BonsaiState {
         } else {
             &[(0, 0), (1, 15)]
         };
+        let eff_max_m = max_verify_m.clamp(active_mtp + 1, MAX_MTP_DRAFT + 1);
 
         hip.sync()?;
 
         if active_mtp > 0 || active_lookup > 0 {
             let mut verify_ms: Vec<usize> = Vec::new();
             if active_mtp > 0 {
-                verify_ms.push(active_mtp + 1);
-                if active_mtp == 3 {
-                    verify_ms.push(MAX_MTP_DRAFT + 1); // adaptive M=5 extension
+                for m in (active_mtp + 1)..=eff_max_m {
+                    verify_ms.push(m);
                 }
             } else {
                 for m in 2..=(active_lookup + 1).min(MAX_MTP_DRAFT + 1) {
@@ -727,76 +910,111 @@ impl BonsaiState {
 
         if active_mtp > 0 {
             if let Some(ref mtp) = model.mtp {
-                let max_lead = if active_mtp == 3 {
-                    MAX_MTP_DRAFT + 1
+                if active_mtp == 3 {
+                    // Pre-warm two-stage chained static draft graphs (Stage 1: 3 base drafts; Stage 2: +1/+2/+3)
+                    for &(slot, mtp_splits) in tiers {
+                        for n_lead in 1..=eff_max_m {
+                            if self.graph_mtp_stage1_greedy[n_lead - 1][slot].is_none() {
+                                hip.begin_capture()?;
+                                enqueue_mtp_stage1(hip, model, mtp, self, n_lead, mtp_splits, true)?;
+                                let exec = hip.end_capture()?;
+                                self.graph_mtp_stage1_greedy[n_lead - 1][slot] = Some(exec);
+                                count += 1;
+                            }
+                            if self.graph_mtp_stage1_topk32[n_lead - 1][slot].is_none() {
+                                hip.begin_capture()?;
+                                enqueue_mtp_stage1(hip, model, mtp, self, n_lead, mtp_splits, false)?;
+                                let exec = hip.end_capture()?;
+                                self.graph_mtp_stage1_topk32[n_lead - 1][slot] = Some(exec);
+                                count += 1;
+                            }
+                        }
+                        let max_ext = eff_max_m.saturating_sub(4).min(3);
+                        for ext in 1..=max_ext {
+                            if self.graph_mtp_stage2_greedy[ext - 1][slot].is_none() {
+                                hip.begin_capture()?;
+                                enqueue_mtp_stage2(hip, model, mtp, self, ext, mtp_splits, true)?;
+                                let exec = hip.end_capture()?;
+                                self.graph_mtp_stage2_greedy[ext - 1][slot] = Some(exec);
+                                count += 1;
+                            }
+                            if self.graph_mtp_stage2_topk32[ext - 1][slot].is_none() {
+                                hip.begin_capture()?;
+                                enqueue_mtp_stage2(hip, model, mtp, self, ext, mtp_splits, false)?;
+                                let exec = hip.end_capture()?;
+                                self.graph_mtp_stage2_topk32[ext - 1][slot] = Some(exec);
+                                count += 1;
+                            }
+                        }
+                    }
                 } else {
-                    active_mtp + 1
-                };
-                for &(slot, mtp_splits) in tiers {
-                    if self.graph_mtp_draft_m1[slot].is_none() {
-                        hip.begin_capture()?;
-                        enqueue_mtp_draft(
-                            hip,
-                            model,
-                            mtp,
-                            self,
-                            self.mtp_h_out.ptr(),
-                            1,
-                            mtp_splits,
-                            LogitTail::Argmax,
-                        )?;
-                        let exec = hip.end_capture()?;
-                        self.graph_mtp_draft_m1[slot] = Some(exec);
-                        count += 1;
-                    }
-                    if self.graph_mtp_draft_m1_topk32[slot].is_none() {
-                        hip.begin_capture()?;
-                        enqueue_mtp_draft(
-                            hip,
-                            model,
-                            mtp,
-                            self,
-                            self.mtp_h_out.ptr(),
-                            1,
-                            mtp_splits,
-                            LogitTail::TopK32,
-                        )?;
-                        let exec = hip.end_capture()?;
-                        self.graph_mtp_draft_m1_topk32[slot] = Some(exec);
-                        count += 1;
-                    }
-                    for m in 1..=max_lead.min(MAX_MTP_DRAFT + 1) {
-                        if self.graph_mtp_lead[m - 1][slot].is_none() {
+                    let max_lead = active_mtp + 1;
+                    for &(slot, mtp_splits) in tiers {
+                        if self.graph_mtp_draft_m1[slot].is_none() {
                             hip.begin_capture()?;
                             enqueue_mtp_draft(
                                 hip,
                                 model,
                                 mtp,
                                 self,
-                                self.mtp_h_saved.ptr(),
-                                m,
+                                self.mtp_h_out.ptr(),
+                                1,
                                 mtp_splits,
                                 LogitTail::Argmax,
                             )?;
                             let exec = hip.end_capture()?;
-                            self.graph_mtp_lead[m - 1][slot] = Some(exec);
+                            self.graph_mtp_draft_m1[slot] = Some(exec);
                             count += 1;
                         }
-                        if self.graph_mtp_lead_topk32[m - 1][slot].is_none() {
+                        if self.graph_mtp_draft_m1_topk32[slot].is_none() {
                             hip.begin_capture()?;
                             enqueue_mtp_draft(
                                 hip,
                                 model,
                                 mtp,
                                 self,
-                                self.mtp_h_saved.ptr(),
-                                m,
+                                self.mtp_h_out.ptr(),
+                                1,
                                 mtp_splits,
                                 LogitTail::TopK32,
                             )?;
                             let exec = hip.end_capture()?;
-                            self.graph_mtp_lead_topk32[m - 1][slot] = Some(exec);
+                            self.graph_mtp_draft_m1_topk32[slot] = Some(exec);
                             count += 1;
+                        }
+                        for m in 1..=max_lead.min(MAX_MTP_DRAFT + 1) {
+                            if self.graph_mtp_lead[m - 1][slot].is_none() {
+                                hip.begin_capture()?;
+                                enqueue_mtp_draft(
+                                    hip,
+                                    model,
+                                    mtp,
+                                    self,
+                                    self.mtp_h_saved.ptr(),
+                                    m,
+                                    mtp_splits,
+                                    LogitTail::Argmax,
+                                )?;
+                                let exec = hip.end_capture()?;
+                                self.graph_mtp_lead[m - 1][slot] = Some(exec);
+                                count += 1;
+                            }
+                            if self.graph_mtp_lead_topk32[m - 1][slot].is_none() {
+                                hip.begin_capture()?;
+                                enqueue_mtp_draft(
+                                    hip,
+                                    model,
+                                    mtp,
+                                    self,
+                                    self.mtp_h_saved.ptr(),
+                                    m,
+                                    mtp_splits,
+                                    LogitTail::TopK32,
+                                )?;
+                                let exec = hip.end_capture()?;
+                                self.graph_mtp_lead_topk32[m - 1][slot] = Some(exec);
+                                count += 1;
+                            }
                         }
                     }
                 }
@@ -885,8 +1103,8 @@ pub fn launch_pq2_matmul(
     let mut k = w.k as i32;
     let mut n = w.n as i32;
 
+    let is_ptq1 = w.pack == WeightPack::Ptq1_0;
     if m == 1 {
-        let grid_x = ((w.n + 15) / 16) as u32;
         let mut args = [
             arg_ptr(&mut qs_p),
             arg_ptr(&mut sc_p),
@@ -896,13 +1114,26 @@ pub fn launch_pq2_matmul(
             arg_ptr(&mut k),
             arg_ptr(&mut n),
         ];
-        hip.launch(hip.kernel("pq2_0_gemv_m1"), (grid_x, 1, 1), (128, 1, 1), 0, &mut args)
-    } else if m <= 5 {
-        let kname = match m {
-            2 => "pq2_0_gemv_m2",
-            3 => "pq2_0_gemv_m3",
-            4 => "pq2_0_gemv_m4",
-            5 => "pq2_0_gemv_m5",
+        if is_ptq1 {
+            // 8-wave wave-uniform SMEM-x + 256-entry LDS LUT (32 rows/WG)
+            let grid_x = ((w.n + 31) / 32) as u32;
+            hip.launch(hip.kernel("ptq1_0_gemv_m1"), (grid_x, 1, 1), (256, 1, 1), 0, &mut args)
+        } else {
+            let grid_x = ((w.n + 15) / 16) as u32;
+            hip.launch(hip.kernel("pq2_0_gemv_m1"), (grid_x, 1, 1), (128, 1, 1), 0, &mut args)
+        }
+    } else if (!is_ptq1 && m <= 5) || (is_ptq1 && m <= 7) {
+        let kname = match (is_ptq1, m) {
+            (false, 2) => "pq2_0_gemv_m2",
+            (false, 3) => "pq2_0_gemv_m3",
+            (false, 4) => "pq2_0_gemv_m4",
+            (false, 5) => "pq2_0_gemv_m5",
+            (true, 2) => "ptq1_0_gemv_m2",
+            (true, 3) => "ptq1_0_gemv_m3",
+            (true, 4) => "ptq1_0_gemv_m4",
+            (true, 5) => "ptq1_0_gemv_m5",
+            (true, 6) => "ptq1_0_gemv_m6",
+            (true, 7) => "ptq1_0_gemv_m7",
             _ => unreachable!(),
         };
         let grid_x = ((w.n + 31) / 32) as u32;
@@ -919,6 +1150,7 @@ pub fn launch_pq2_matmul(
     } else if m <= 16 {
         let mut mi = m as i32;
         let grid_x = ((w.n + 63) / 64) as u32;
+        let kname = if is_ptq1 { "ptq1_0_gemm_wmma_m16" } else { "pq2_0_gemm_wmma_m16" };
         let mut args = [
             arg_ptr(&mut qs_p),
             arg_ptr(&mut sc_p),
@@ -930,17 +1162,18 @@ pub fn launch_pq2_matmul(
             arg_ptr(&mut mi),
         ];
         hip.launch(
-            hip.kernel("pq2_0_gemm_wmma_m16"),
+            hip.kernel(kname),
             (grid_x, 1, 1),
             (128, 1, 1),
             0,
             &mut args,
         )
     } else {
-        // Coalesced double-buffered 48x128 WMMA 16x16x16 FP16 (exact divisor of M=480, 1 barrier/blk)!
+        // Coalesced 48x128 WMMA 16x16x16 FP16 (exact divisor of M=480, 4 WGs/CU)!
         let mut mi = m as i32;
         let grid_x = ((w.n + 127) / 128) as u32;
         let grid_y = ((m + 47) / 48) as u32;
+        let kname = if is_ptq1 { "ptq1_0_gemm_wmma" } else { "pq2_0_gemm_wmma" };
         let mut args = [
             arg_ptr(&mut qs_p),
             arg_ptr(&mut sc_p),
@@ -952,7 +1185,7 @@ pub fn launch_pq2_matmul(
             arg_ptr(&mut mi),
         ];
         hip.launch(
-            hip.kernel("pq2_0_gemm_wmma"),
+            hip.kernel(kname),
             (grid_x, grid_y, 1),
             (256, 1, 1),
             0,
@@ -974,7 +1207,11 @@ pub fn launch_pq2_ffn_down(
     scratch_part: *mut c_void,
     m: usize,
 ) -> Result<(), String> {
-    if (m == 4 || m == 5) && w.n == N_EMBD && w.k >= 16384 && !scratch_part.is_null() {
+    let use_sk3 = match w.pack {
+        WeightPack::Pq2_0 => m == 4 || m == 5,
+        WeightPack::Ptq1_0 => m == 4 || m == 6 || m == 7,
+    };
+    if use_sk3 && w.n == N_EMBD && w.k >= 16384 && !scratch_part.is_null() {
         let mut qs_p = w.qs.ptr();
         let mut sc_p = w.scales.ptr();
         let mut x_p = x_f16;
@@ -984,7 +1221,15 @@ pub fn launch_pq2_ffn_down(
         let mut k = w.k as i32;
         let mut n = w.n as i32;
         let mut mi = m as i32;
-        let kname = if m == 4 { "pq2_0_gemv_sk3_m4" } else { "pq2_0_gemv_sk3_m5" };
+        let kname = match (w.pack, m) {
+            (WeightPack::Pq2_0, 4) => "pq2_0_gemv_sk3_m4",
+            (WeightPack::Pq2_0, 5) => "pq2_0_gemv_sk3_m5",
+            (WeightPack::Ptq1_0, 4) => "ptq1_0_gemv_sk3_m4",
+            (WeightPack::Ptq1_0, 5) => "ptq1_0_gemv_sk3_m5",
+            (WeightPack::Ptq1_0, 6) => "ptq1_0_gemv_sk3_m6",
+            (WeightPack::Ptq1_0, 7) => "ptq1_0_gemv_sk3_m7",
+            _ => unreachable!(),
+        };
         let grid_x = ((w.n + 31) / 32) as u32;
         let mut a1 = [
             arg_ptr(&mut qs_p),
@@ -1150,8 +1395,12 @@ pub fn launch_embed_tokens(
         arg_ptr(&mut out_p),
         arg_ptr(&mut hdim),
     ];
+    let kname = match model.token_embd.pack {
+        WeightPack::Pq2_0 => "embed_pq2_0_inv_hadamard",
+        WeightPack::Ptq1_0 => "embed_ptq1_0_inv_hadamard",
+    };
     hip.launch(
-        hip.kernel("embed_pq2_0_inv_hadamard"),
+        hip.kernel(kname),
         (5, m as u32, 1),
         (256, 1, 1),
         0,
@@ -1174,6 +1423,46 @@ fn launch_argmax(hip: &HipContext, logits: *mut c_void, out_ids: *mut c_void, co
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn launch_topk32_full(
+    hip: &HipContext,
+    logits: *mut c_void,
+    out_vals: *mut c_void,
+    out_ids: *mut c_void,
+    count: usize,
+    presence_bitmap: *mut c_void,
+    sampling_params: *mut c_void,
+    spec_tokens: *mut c_void,
+    spec_count_base: i32,
+) -> Result<(), String> {
+    let mut lp = logits;
+    let mut vp = out_vals;
+    let mut ip = out_ids;
+    let mut vocab = N_VOCAB as i32;
+    let mut bp = presence_bitmap;
+    let mut sp = sampling_params;
+    let mut st = spec_tokens;
+    let mut scb = spec_count_base;
+    let mut args = [
+        arg_ptr(&mut lp),
+        arg_ptr(&mut vp),
+        arg_ptr(&mut ip),
+        arg_ptr(&mut vocab),
+        arg_ptr(&mut bp),
+        arg_ptr(&mut sp),
+        arg_ptr(&mut st),
+        arg_ptr(&mut scb),
+    ];
+    hip.launch(
+        hip.kernel("topk32_vocab_f32"),
+        (count as u32, 1, 1),
+        (512, 1, 1),
+        0,
+        &mut args,
+    )
+}
+
 #[inline]
 pub fn launch_topk32(
     hip: &HipContext,
@@ -1182,22 +1471,16 @@ pub fn launch_topk32(
     out_ids: *mut c_void,
     count: usize,
 ) -> Result<(), String> {
-    let mut lp = logits;
-    let mut vp = out_vals;
-    let mut ip = out_ids;
-    let mut vocab = N_VOCAB as i32;
-    let mut args = [
-        arg_ptr(&mut lp),
-        arg_ptr(&mut vp),
-        arg_ptr(&mut ip),
-        arg_ptr(&mut vocab),
-    ];
-    hip.launch(
-        hip.kernel("topk32_vocab_f32"),
-        (count as u32, 1, 1),
-        (512, 1, 1),
-        0,
-        &mut args,
+    launch_topk32_full(
+        hip,
+        logits,
+        out_vals,
+        out_ids,
+        count,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        ptr::null_mut(),
+        -1,
     )
 }
 
@@ -1496,7 +1779,7 @@ fn enqueue_trunk_body(
                             ];
                             hip.launch(
                                 hip.kernel("gated_delta_net_step_f32"),
-                                (48, if m <= 5 { 4 } else { 1 }, 1),
+                                (48, if m <= 7 { 4 } else { 1 }, 1),
                                 (128, 1, 1),
                                 0,
                                 &mut args,
@@ -1542,7 +1825,7 @@ fn enqueue_trunk_body(
                             ];
                             hip.launch(
                                 hip.kernel("gated_delta_net_step"),
-                                (48, if m <= 5 { 4 } else { 1 }, 1),
+                                (48, if m <= 7 { 4 } else { 1 }, 1),
                                 (128, 1, 1),
                                 0,
                                 &mut args,
@@ -1761,9 +2044,11 @@ fn enqueue_trunk_body(
                     let mut pml_p = state.attn_split_ml.ptr();
                     let mut kvp_p = state.kv_pos_dev.ptr();
                     let mut ns = if m >= 3 && m <= 5 {
-                        // 4 KV heads x 30 splits = 120 blocks of 256 threads = 2 blocks/CU (max occupancy)
-                        // Beats 60 splits across 18K..65K (-0.12 to -0.34 ms/verify, up to 373 GB/s)!
+                        // wmma_g2 (2 WGs/CU): 4 KV heads x 30 splits = 120 blocks (exact 2x 60 CUs)
                         attn_splits.min(30)
+                    } else if m >= 6 && m <= 7 {
+                        // wmma_g3 (384 thr, 12 waves/WG): 4 x 60 = 240 blocks cuts straggler tail (-7-9% at 32K..98K!)
+                        attn_splits.min(60)
                     } else {
                         attn_splits
                     };
@@ -1780,7 +2065,7 @@ fn enqueue_trunk_body(
                         arg_ptr(&mut ns),
                         arg_ptr(&mut max_ctx),
                     ];
-                    if m >= 2 && m <= 5 {
+                    if m >= 2 && m <= 7 {
                         let mut mi = m as i32;
                         let mut margs = [
                             arg_ptr(&mut q_p),
@@ -1797,8 +2082,10 @@ fn enqueue_trunk_body(
                         ];
                         let (wk, wthr) = if m <= 2 {
                             ("full_attn_gqa_splitk_wmma_g1", 128u32)
-                        } else {
+                        } else if m <= 5 {
                             ("full_attn_gqa_splitk_wmma_g2", 256u32)
+                        } else {
+                            ("full_attn_gqa_splitk_wmma_g3", 384u32)
                         };
                         hip.launch(
                             hip.kernel(wk),
@@ -1954,12 +2241,17 @@ fn enqueue_trunk_body(
                 launch_argmax(hip, state.logits.ptr(), state.argmax_dev.ptr(), compute_logits_count)?;
             }
             LogitTail::TopK32 => {
-                launch_topk32(
+                let spec_base = if compute_logits_count > 1 { 0 } else { -1 };
+                launch_topk32_full(
                     hip,
                     state.logits.ptr(),
                     state.topk_vals_dev.ptr(),
                     state.topk_ids_dev.ptr(),
                     compute_logits_count,
+                    state.presence_bitmap_dev.ptr(),
+                    state.sampling_params_dev.ptr(),
+                    state.spec_tokens_dev.ptr(),
+                    spec_base,
                 )?;
             }
             LogitTail::None => {}
@@ -2106,23 +2398,26 @@ pub fn verify_batch_mtp(
     assert!(m >= 2 && m <= MAX_MTP_DRAFT + 1);
     assert!(state.kv_pos + m <= state.max_ctx);
 
-    // Stage tokens, pos_3d, kv_pos into pinned memory so async H2D DMA never races with HIP Graph!
+    // Stage tokens, pos_3d, kv_pos, and spec_tokens (tokens[1..m]) into pinned memory so async H2D DMA never races!
     {
-        let s = state.host_small_in.as_mut_slice::<i32>(24);
+        let s = state.host_small_in.as_mut_slice::<i32>(48);
         for (i, &t) in tokens.iter().enumerate() {
             s[i] = t as i32;
         }
         for (i, p) in pos_3d.iter().enumerate() {
-            s[6 + i * 3 + 0] = p[0];
-            s[6 + i * 3 + 1] = p[1];
-            s[6 + i * 3 + 2] = p[2];
+            s[8 + i * 3 + 0] = p[0];
+            s[8 + i * 3 + 1] = p[1];
+            s[8 + i * 3 + 2] = p[2];
         }
-        s[23] = state.kv_pos as i32;
+        s[32] = state.kv_pos as i32;
     }
-    let s = state.host_small_in.as_slice::<i32>(24);
+    let s = state.host_small_in.as_slice::<i32>(48);
     hip.upload_async(&state.tokens_dev, &s[0..m])?;
-    hip.upload_async(&state.pos_3d_dev, &s[6..6 + m * 3])?;
-    hip.upload_async(&state.kv_pos_dev, &s[23..24])?;
+    if use_gpu_topk && !greedy && m > 1 {
+        hip.upload_async(&state.spec_tokens_dev, &s[1..m])?;
+    }
+    hip.upload_async(&state.pos_3d_dev, &s[8..8 + m * 3])?;
+    hip.upload_async(&state.kv_pos_dev, &s[32..33])?;
 
     let (sk_idx, attn_splits) = splitk_tier_and_splits(state.kv_pos);
     let m_idx = m - 2;
@@ -2233,12 +2528,16 @@ pub fn topk32_logits_gpu(
     state: &mut BonsaiState,
     count: usize,
 ) -> Result<(), String> {
-    launch_topk32(
+    launch_topk32_full(
         hip,
         state.logits.ptr(),
         state.topk_vals_dev.ptr(),
         state.topk_ids_dev.ptr(),
         count,
+        state.presence_bitmap_dev.ptr(),
+        state.sampling_params_dev.ptr(),
+        ptr::null_mut(),
+        -1,
     )?;
     download_topk32_gpu(hip, state, count)
 }
@@ -2514,15 +2813,583 @@ fn enqueue_mtp_draft(
     launch_pq2_matmul(hip, &model.output, state.x_rot_f16.ptr(), ptr::null_mut(), state.logits.ptr(), 1)?;
     match logit_tail {
         LogitTail::Argmax => launch_argmax(hip, state.logits.ptr(), state.argmax_dev.ptr(), 1),
-        LogitTail::TopK32 => launch_topk32(
+        LogitTail::TopK32 => launch_topk32_full(
             hip,
             state.logits.ptr(),
             state.topk_vals_dev.ptr(),
             state.topk_ids_dev.ptr(),
             1,
+            state.presence_bitmap_dev.ptr(),
+            state.sampling_params_dev.ptr(),
+            ptr::null_mut(),
+            -1,
         ),
         LogitTail::None => Ok(()),
     }
+}
+
+/// Enqueue ONE chained blk.64 MTP step inside a static Stage 1 or Stage 2 HIP Graph:
+///   - `tok_dev_ptr`: `state.tokens_dev` (step 0 lead) or `state.mtp_chain_tok_dev` (steps 1..5)
+///   - `h_in_ptr`: `state.mtp_h_saved` (step 0 lead) or `state.mtp_h_out` (steps 1..5)
+///   - `pos_dev_ptr`: `state.pos_3d_dev` (step 0 lead) or `state.mtp_chain_pos_dev + (step-1)*12`
+///   - On-device tail samples greedy (`argmax_vocab_draft_f32`) or Philox Top-K (`topk32_vocab_f32`
+///     with `presence_bitmap + spec_tokens[0..draft_step]` + `topk32_sample_draft_step_f32`),
+///     writes next token into `mtp_chain_tok_dev[0]`, and advances `mtp_kv_pos_dev` & `mtp_last_kv_pos_dev`!
+#[allow(clippy::too_many_arguments)]
+fn enqueue_mtp_chained_step(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    mtp: &MtpLayerWeights,
+    state: &BonsaiState,
+    tok_dev_ptr: *mut c_void,
+    h_in_ptr: *mut c_void,
+    pos_dev_ptr: *mut c_void,
+    m: usize,
+    mtp_splits: i32,
+    greedy: bool,
+    draft_step: usize,
+) -> Result<(), String> {
+    let last = m - 1;
+    launch_embed_tokens(hip, model, tok_dev_ptr, state.mtp_e.ptr(), m)?;
+    launch_rmsnorm_f32(hip, state.mtp_e.ptr(), mtp.enorm.ptr(), state.mtp_enorm.ptr(), N_EMBD, m)?;
+    launch_rmsnorm_f32(hip, h_in_ptr, mtp.hnorm.ptr(), state.mtp_hnorm.ptr(), N_EMBD, m)?;
+    {
+        let mut ap = state.mtp_enorm.ptr();
+        let mut bp = state.mtp_hnorm.ptr();
+        let mut op = state.mtp_eh_cat.ptr();
+        let mut mi = m as i32;
+        let mut args = [arg_ptr(&mut ap), arg_ptr(&mut bp), arg_ptr(&mut op), arg_ptr(&mut mi)];
+        hip.launch(
+            hip.kernel("concat_2_5120"),
+            (((N_EMBD + 255) / 256) as u32, m as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+    }
+    launch_q4_matmul(hip, &mtp.eh_proj, state.mtp_eh_cat.ptr(), ptr::null_mut(), state.mtp_x.ptr(), m)?;
+    launch_rmsnorm_f32(hip, state.mtp_x.ptr(), mtp.attn_norm.ptr(), state.x_norm.ptr(), N_EMBD, m)?;
+
+    launch_q4_matmul(hip, &mtp.kv_proj, state.x_norm.ptr(), ptr::null_mut(), state.qkv_buf.ptr(), m)?;
+    {
+        let mut kv_p = state.qkv_buf.ptr();
+        let mut knw_p = mtp.k_norm.ptr();
+        let mut pos_p = pos_dev_ptr;
+        let mut kc_p = state.mtp_k_cache.ptr();
+        let mut ks_p = state.mtp_k_scale.ptr();
+        let mut vc_p = state.mtp_v_cache.ptr();
+        let mut vs_p = state.mtp_v_scale.ptr();
+        let mut kvp_p = state.mtp_kv_pos_dev.ptr();
+        let mut eps = RMS_EPS;
+        let mut max_ctx = state.kv_stride as i32;
+        let mut args = [
+            arg_ptr(&mut kv_p),
+            arg_ptr(&mut knw_p),
+            arg_ptr(&mut pos_p),
+            arg_ptr(&mut kc_p),
+            arg_ptr(&mut ks_p),
+            arg_ptr(&mut vc_p),
+            arg_ptr(&mut vs_p),
+            arg_ptr(&mut kvp_p),
+            arg_ptr(&mut eps),
+            arg_ptr(&mut max_ctx),
+        ];
+        hip.launch(hip.kernel("full_attn_kvwrite_only"), (4, m as u32, 1), (256, 1, 1), 0, &mut args)?;
+    }
+
+    launch_q4_matmul(
+        hip,
+        &mtp.q_proj,
+        state.x_norm.ptr_at(last * N_EMBD * 4),
+        ptr::null_mut(),
+        state.qkv_buf.ptr(),
+        1,
+    )?;
+    {
+        let mut q_p = state.qkv_buf.ptr();
+        let mut qnw_p = mtp.q_norm.ptr();
+        let mut pos_p = unsafe { (pos_dev_ptr as *mut u8).add(last * 3 * 4) as *mut c_void };
+        let mut qo_p = state.attn_q.ptr();
+        let mut eps = RMS_EPS;
+        let mut args = [
+            arg_ptr(&mut q_p),
+            arg_ptr(&mut qnw_p),
+            arg_ptr(&mut pos_p),
+            arg_ptr(&mut qo_p),
+            arg_ptr(&mut eps),
+        ];
+        hip.launch(hip.kernel("full_attn_qnorm_imrope_only"), (24, 1, 1), (256, 1, 1), 0, &mut args)?;
+    }
+
+    if mtp_splits > 0 {
+        let mut q_p = state.attn_q.ptr();
+        let mut kc_p = state.mtp_k_cache.ptr();
+        let mut ks_p = state.mtp_k_scale.ptr();
+        let mut vc_p = state.mtp_v_cache.ptr();
+        let mut vs_p = state.mtp_v_scale.ptr();
+        let mut po_p = state.attn_split_o.ptr();
+        let mut pml_p = state.attn_split_ml.ptr();
+        let mut kvp_p = state.mtp_last_kv_pos_dev.ptr();
+        let mut ns = mtp_splits;
+        let mut max_ctx = state.kv_stride as i32;
+        let mut args = [
+            arg_ptr(&mut q_p),
+            arg_ptr(&mut kc_p),
+            arg_ptr(&mut ks_p),
+            arg_ptr(&mut vc_p),
+            arg_ptr(&mut vs_p),
+            arg_ptr(&mut po_p),
+            arg_ptr(&mut pml_p),
+            arg_ptr(&mut kvp_p),
+            arg_ptr(&mut ns),
+            arg_ptr(&mut max_ctx),
+        ];
+        hip.launch(hip.kernel("full_attn_gqa_splitk"), (4, mtp_splits as u32, 1), (192, 1, 1), 0, &mut args)?;
+        let mut out_p = state.attn_out.ptr();
+        let mut rargs = [arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut out_p), arg_ptr(&mut ns)];
+        hip.launch(hip.kernel("full_attn_gqa_splitk_reduce"), (24, 1, 1), (256, 1, 1), 0, &mut rargs)?;
+    } else {
+        let mut q_p = state.attn_q.ptr();
+        let mut kc_p = state.mtp_k_cache.ptr();
+        let mut ks_p = state.mtp_k_scale.ptr();
+        let mut vc_p = state.mtp_v_cache.ptr();
+        let mut vs_p = state.mtp_v_scale.ptr();
+        let mut out_p = state.attn_out.ptr();
+        let mut kvp_p = state.mtp_last_kv_pos_dev.ptr();
+        let mut mi = 1i32;
+        let mut max_ctx = state.kv_stride as i32;
+        let mut args = [
+            arg_ptr(&mut q_p),
+            arg_ptr(&mut kc_p),
+            arg_ptr(&mut ks_p),
+            arg_ptr(&mut vc_p),
+            arg_ptr(&mut vs_p),
+            arg_ptr(&mut out_p),
+            arg_ptr(&mut kvp_p),
+            arg_ptr(&mut mi),
+            arg_ptr(&mut max_ctx),
+        ];
+        hip.launch(hip.kernel("full_attn_flash"), (24, 1, 1), (256, 1, 1), 0, &mut args)?;
+    }
+
+    {
+        let mut ao_p = state.attn_out.ptr();
+        let mut qkv_p = state.qkv_buf.ptr();
+        let mut out_p = state.attn_q.ptr();
+        let mut qkv_stride = 12288i32;
+        let mut args = [arg_ptr(&mut ao_p), arg_ptr(&mut qkv_p), arg_ptr(&mut out_p), arg_ptr(&mut qkv_stride)];
+        hip.launch(hip.kernel("attn_gate_f32"), (24, 1, 1), (256, 1, 1), 0, &mut args)?;
+    }
+    let mtp_x_last = state.mtp_x.ptr_at(last * N_EMBD * 4);
+    launch_q4_matmul(hip, &mtp.attn_output, state.attn_q.ptr(), mtp_x_last, mtp_x_last, 1)?;
+    launch_rmsnorm_f32(hip, mtp_x_last, mtp.post_attn_norm.ptr(), state.x_norm.ptr(), N_EMBD, 1)?;
+    launch_q4_matmul(hip, &mtp.ffn_gate_up, state.x_norm.ptr(), ptr::null_mut(), state.ffn_gate_up.ptr(), 1)?;
+    {
+        let mut gu_p = state.ffn_gate_up.ptr();
+        let mut out_p = state.ffn_mid_f32.ptr();
+        let mut nff = N_FF as i32;
+        let mut args = [arg_ptr(&mut gu_p), arg_ptr(&mut out_p), arg_ptr(&mut nff)];
+        hip.launch(hip.kernel("swiglu_f32"), (((N_FF + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &mut args)?;
+    }
+    launch_q4_matmul(hip, &mtp.ffn_down, state.ffn_mid_f32.ptr(), mtp_x_last, mtp_x_last, 1)?;
+    launch_rmsnorm_fwht_5120(
+        hip,
+        mtp_x_last,
+        mtp.shared_head_norm.ptr(),
+        model.signs_5120.ptr(),
+        state.x_rot_f16.ptr(),
+        state.mtp_h_out.ptr(),
+        1,
+    )?;
+    launch_pq2_matmul(hip, &model.output, state.x_rot_f16.ptr(), ptr::null_mut(), state.logits.ptr(), 1)?;
+
+    let mut dstep = draft_step as i32;
+    if greedy {
+        let mut lp = state.logits.ptr();
+        let mut dt = state.draft_out_tokens_dev.ptr();
+        let mut dp = state.draft_out_pmax_dev.ptr();
+        let mut nt = state.mtp_chain_tok_dev.ptr();
+        let mut kvp = state.mtp_kv_pos_dev.ptr();
+        let mut lkvp = state.mtp_last_kv_pos_dev.ptr();
+        let mut vocab = N_VOCAB as i32;
+        let mut args = [
+            arg_ptr(&mut lp),
+            arg_ptr(&mut dt),
+            arg_ptr(&mut dp),
+            arg_ptr(&mut nt),
+            arg_ptr(&mut kvp),
+            arg_ptr(&mut lkvp),
+            arg_ptr(&mut vocab),
+            arg_ptr(&mut dstep),
+        ];
+        hip.launch(hip.kernel("argmax_vocab_draft_f32"), (1, 1, 1), (1024, 1, 1), 0, &mut args)
+    } else {
+        launch_topk32_full(
+            hip,
+            state.logits.ptr(),
+            state.topk_vals_dev.ptr(),
+            state.topk_ids_dev.ptr(),
+            1,
+            state.presence_bitmap_dev.ptr(),
+            state.sampling_params_dev.ptr(),
+            state.spec_tokens_dev.ptr(),
+            dstep,
+        )?;
+        let mut tv = state.topk_vals_dev.ptr();
+        let mut ti = state.topk_ids_dev.ptr();
+        let mut sp = state.sampling_params_dev.ptr();
+        let mut dt = state.draft_out_tokens_dev.ptr();
+        let mut dp = state.draft_out_pmax_dev.ptr();
+        let mut dq = state.draft_out_qchosen_dev.ptr();
+        let mut qp = state.draft_q_probs_dev.ptr();
+        let mut qi = state.draft_q_ids_dev.ptr();
+        let mut ql = state.draft_q_len_dev.ptr();
+        let mut st = state.spec_tokens_dev.ptr();
+        let mut nt = state.mtp_chain_tok_dev.ptr();
+        let mut kvp = state.mtp_kv_pos_dev.ptr();
+        let mut lkvp = state.mtp_last_kv_pos_dev.ptr();
+        let mut args = [
+            arg_ptr(&mut tv),
+            arg_ptr(&mut ti),
+            arg_ptr(&mut sp),
+            arg_ptr(&mut dt),
+            arg_ptr(&mut dp),
+            arg_ptr(&mut dq),
+            arg_ptr(&mut qp),
+            arg_ptr(&mut qi),
+            arg_ptr(&mut ql),
+            arg_ptr(&mut st),
+            arg_ptr(&mut nt),
+            arg_ptr(&mut kvp),
+            arg_ptr(&mut lkvp),
+            arg_ptr(&mut dstep),
+        ];
+        hip.launch(
+            hip.kernel("topk32_sample_draft_step_f32"),
+            (1, 1, 1),
+            (32, 1, 1),
+            0,
+            &mut args,
+        )
+    }
+}
+
+/// Stage 1 Static Chained Draft Graph: chains mtp_lead (step 0) + draft #2 (step 1) + draft #3 (step 2)
+/// on GPU with ZERO host syncs between steps!
+fn enqueue_mtp_stage1(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    mtp: &MtpLayerWeights,
+    state: &BonsaiState,
+    n_lead: usize,
+    mtp_splits: i32,
+    greedy: bool,
+) -> Result<(), String> {
+    enqueue_mtp_chained_step(
+        hip,
+        model,
+        mtp,
+        state,
+        state.tokens_dev.ptr(),
+        state.mtp_h_saved.ptr(),
+        state.pos_3d_dev.ptr(),
+        n_lead,
+        mtp_splits,
+        greedy,
+        0,
+    )?;
+    enqueue_mtp_chained_step(
+        hip,
+        model,
+        mtp,
+        state,
+        state.mtp_chain_tok_dev.ptr(),
+        state.mtp_h_out.ptr(),
+        state.mtp_chain_pos_dev.ptr_at(0),
+        1,
+        mtp_splits,
+        greedy,
+        1,
+    )?;
+    enqueue_mtp_chained_step(
+        hip,
+        model,
+        mtp,
+        state,
+        state.mtp_chain_tok_dev.ptr(),
+        state.mtp_h_out.ptr(),
+        state.mtp_chain_pos_dev.ptr_at(3 * 4),
+        1,
+        mtp_splits,
+        greedy,
+        2,
+    )
+}
+
+/// Stage 2 Static Extension Draft Graph: chains `ext_steps` (1, 2, or 3) additional blk.64 steps
+/// (drafts #4, #5, #6 -> verify M=5, M=6, M=7) seamlessly from Stage 1's GPU state!
+fn enqueue_mtp_stage2(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    mtp: &MtpLayerWeights,
+    state: &BonsaiState,
+    ext_steps: usize,
+    mtp_splits: i32,
+    greedy: bool,
+) -> Result<(), String> {
+    assert!((1..=3).contains(&ext_steps));
+    for e in 0..ext_steps {
+        let step = 3 + e;
+        enqueue_mtp_chained_step(
+            hip,
+            model,
+            mtp,
+            state,
+            state.mtp_chain_tok_dev.ptr(),
+            state.mtp_h_out.ptr(),
+            state.mtp_chain_pos_dev.ptr_at((step - 1) * 3 * 4),
+            1,
+            mtp_splits,
+            greedy,
+            step,
+        )?;
+    }
+    Ok(())
+}
+
+/// Launch Stage 1 Static Chained Draft Graph (3 base drafts in ONE HIP Graph + ONE host sync).
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_draft_stage1(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    state: &mut BonsaiState,
+    lead_toks: &[u32],
+    lead_pos: &[[i32; 3]],
+    greedy: bool,
+    sampling_params: Option<&SamplingParamsDev>,
+    use_graph: bool,
+) -> Result<MtpDraftResult, String> {
+    let mtp = model.mtp.as_ref().ok_or("MTP weights not loaded")?;
+    let n_lead = lead_toks.len();
+    assert!((1..=MAX_MTP_DRAFT + 1).contains(&n_lead));
+    assert_eq!(lead_pos.len(), n_lead);
+    assert!(state.mtp_kv_pos + n_lead + 2 <= state.max_ctx);
+
+    let last_p = lead_pos[n_lead - 1][0];
+    // Stage lead_toks [0..8], lead_pos [8..32], chain_pos [32..50], kv_pos [50..52], params [52..60]
+    {
+        let s = state.host_small_in.as_mut_slice::<i32>(64);
+        for (i, &t) in lead_toks.iter().enumerate() {
+            s[i] = t as i32;
+        }
+        for (i, p) in lead_pos.iter().enumerate() {
+            s[8 + i * 3 + 0] = p[0];
+            s[8 + i * 3 + 1] = p[1];
+            s[8 + i * 3 + 2] = p[2];
+        }
+        for c in 0..MAX_MTP_DRAFT {
+            let p = last_p + 1 + c as i32;
+            s[32 + c * 3 + 0] = p;
+            s[32 + c * 3 + 1] = p;
+            s[32 + c * 3 + 2] = p;
+        }
+        s[50] = state.mtp_kv_pos as i32;
+        s[51] = (state.mtp_kv_pos + n_lead - 1) as i32;
+    }
+    if let Some(sp) = sampling_params {
+        let sp_slice = state.host_small_in.as_mut_slice::<SamplingParamsDev>(16);
+        sp_slice[14] = *sp;
+    }
+    let s = state.host_small_in.as_slice::<i32>(64);
+    hip.upload_async(&state.tokens_dev, &s[0..n_lead])?;
+    hip.upload_async(&state.pos_3d_dev, &s[8..8 + n_lead * 3])?;
+    hip.upload_async(&state.mtp_chain_pos_dev, &s[32..32 + MAX_MTP_DRAFT * 3])?;
+    hip.upload_async(&state.mtp_kv_pos_dev, &s[50..51])?;
+    hip.upload_async(&state.mtp_last_kv_pos_dev, &s[51..52])?;
+    if sampling_params.is_some() {
+        let sp_slice = state.host_small_in.as_slice::<SamplingParamsDev>(16);
+        hip.upload_async(&state.sampling_params_dev, &sp_slice[14..15])?;
+    }
+
+    let (slot, mtp_splits) = splitk_tier_and_splits(state.mtp_kv_pos + n_lead + 1);
+    if use_graph {
+        let need_cap = if greedy {
+            state.graph_mtp_stage1_greedy[n_lead - 1][slot].is_none()
+        } else {
+            state.graph_mtp_stage1_topk32[n_lead - 1][slot].is_none()
+        };
+        if need_cap {
+            hip.sync()?;
+            hip.begin_capture()?;
+            enqueue_mtp_stage1(hip, model, mtp, state, n_lead, mtp_splits, greedy)?;
+            let exec = hip.end_capture()?;
+            if greedy {
+                state.graph_mtp_stage1_greedy[n_lead - 1][slot] = Some(exec);
+            } else {
+                state.graph_mtp_stage1_topk32[n_lead - 1][slot] = Some(exec);
+            }
+        }
+        let g = if greedy {
+            state.graph_mtp_stage1_greedy[n_lead - 1][slot].as_ref().unwrap()
+        } else {
+            state.graph_mtp_stage1_topk32[n_lead - 1][slot].as_ref().unwrap()
+        };
+        hip.launch_graph(g)?;
+    } else {
+        enqueue_mtp_stage1(hip, model, mtp, state, n_lead, mtp_splits, greedy)?;
+    }
+
+    state.mtp_kv_pos += n_lead + 2;
+
+    // Single async download + single hip.sync() for all 3 Stage 1 drafts!
+    hip.download_async(state.host_draft_tokens.as_mut_slice::<i32>(3), &state.draft_out_tokens_dev)?;
+    hip.download_async(state.host_draft_pmax.as_mut_slice::<f32>(3), &state.draft_out_pmax_dev)?;
+    if !greedy {
+        hip.download_async(
+            state.host_draft_qchosen.as_mut_slice::<f32>(3),
+            &state.draft_out_qchosen_dev,
+        )?;
+        hip.download_async(
+            state.host_draft_q_probs.as_mut_slice::<f32>(3 * TOPK_GPU),
+            &state.draft_q_probs_dev,
+        )?;
+        hip.download_async(
+            state.host_draft_q_ids.as_mut_slice::<i32>(3 * TOPK_GPU),
+            &state.draft_q_ids_dev,
+        )?;
+        hip.download_async(state.host_draft_q_len.as_mut_slice::<i32>(3), &state.draft_q_len_dev)?;
+    }
+    hip.sync()?;
+
+    let tokens: Vec<u32> = state.host_draft_tokens.as_slice::<i32>(3).iter().map(|&t| t as u32).collect();
+    let p_max: Vec<f32> = state.host_draft_pmax.as_slice::<f32>(3).to_vec();
+    let (q_chosen, q_probs) = if greedy {
+        (Vec::new(), Vec::new())
+    } else {
+        let qc = state.host_draft_qchosen.as_slice::<f32>(3).to_vec();
+        let qp_all = state.host_draft_q_probs.as_slice::<f32>(3 * TOPK_GPU);
+        let qi_all = state.host_draft_q_ids.as_slice::<i32>(3 * TOPK_GPU);
+        let ql_all = state.host_draft_q_len.as_slice::<i32>(3);
+        let mut qv = Vec::with_capacity(3);
+        for s in 0..3 {
+            let k = (ql_all[s] as usize).clamp(1, TOPK_GPU);
+            let mut dist = Vec::with_capacity(k);
+            for j in 0..k {
+                let p = qp_all[s * TOPK_GPU + j];
+                if p > 0.0 {
+                    dist.push((qi_all[s * TOPK_GPU + j] as u32, p));
+                }
+            }
+            qv.push(dist);
+        }
+        (qc, qv)
+    };
+    Ok(MtpDraftResult {
+        tokens,
+        p_max,
+        q_chosen,
+        q_probs,
+    })
+}
+
+/// Launch Stage 2 Static Extension Draft Graph (+1, +2, or +3 additional drafts in ONE HIP Graph + ONE sync).
+pub fn mtp_draft_stage2(
+    hip: &HipContext,
+    model: &BonsaiModel,
+    state: &mut BonsaiState,
+    ext_steps: usize,
+    greedy: bool,
+    use_graph: bool,
+) -> Result<MtpDraftResult, String> {
+    let mtp = model.mtp.as_ref().ok_or("MTP weights not loaded")?;
+    assert!((1..=3).contains(&ext_steps));
+    assert!(state.mtp_kv_pos + ext_steps <= state.max_ctx);
+
+    let (slot, mtp_splits) = splitk_tier_and_splits(state.mtp_kv_pos + ext_steps - 1);
+    if use_graph {
+        let need_cap = if greedy {
+            state.graph_mtp_stage2_greedy[ext_steps - 1][slot].is_none()
+        } else {
+            state.graph_mtp_stage2_topk32[ext_steps - 1][slot].is_none()
+        };
+        if need_cap {
+            hip.sync()?;
+            hip.begin_capture()?;
+            enqueue_mtp_stage2(hip, model, mtp, state, ext_steps, mtp_splits, greedy)?;
+            let exec = hip.end_capture()?;
+            if greedy {
+                state.graph_mtp_stage2_greedy[ext_steps - 1][slot] = Some(exec);
+            } else {
+                state.graph_mtp_stage2_topk32[ext_steps - 1][slot] = Some(exec);
+            }
+        }
+        let g = if greedy {
+            state.graph_mtp_stage2_greedy[ext_steps - 1][slot].as_ref().unwrap()
+        } else {
+            state.graph_mtp_stage2_topk32[ext_steps - 1][slot].as_ref().unwrap()
+        };
+        hip.launch_graph(g)?;
+    } else {
+        enqueue_mtp_stage2(hip, model, mtp, state, ext_steps, mtp_splits, greedy)?;
+    }
+
+    state.mtp_kv_pos += ext_steps;
+
+    let total = 3 + ext_steps;
+    hip.download_async(state.host_draft_tokens.as_mut_slice::<i32>(total), &state.draft_out_tokens_dev)?;
+    hip.download_async(state.host_draft_pmax.as_mut_slice::<f32>(total), &state.draft_out_pmax_dev)?;
+    if !greedy {
+        hip.download_async(
+            state.host_draft_qchosen.as_mut_slice::<f32>(total),
+            &state.draft_out_qchosen_dev,
+        )?;
+        hip.download_async(
+            state.host_draft_q_probs.as_mut_slice::<f32>(total * TOPK_GPU),
+            &state.draft_q_probs_dev,
+        )?;
+        hip.download_async(
+            state.host_draft_q_ids.as_mut_slice::<i32>(total * TOPK_GPU),
+            &state.draft_q_ids_dev,
+        )?;
+        hip.download_async(
+            state.host_draft_q_len.as_mut_slice::<i32>(total),
+            &state.draft_q_len_dev,
+        )?;
+    }
+    hip.sync()?;
+
+    let tokens: Vec<u32> = state.host_draft_tokens.as_slice::<i32>(total)[3..total]
+        .iter()
+        .map(|&t| t as u32)
+        .collect();
+    let p_max: Vec<f32> = state.host_draft_pmax.as_slice::<f32>(total)[3..total].to_vec();
+    let (q_chosen, q_probs) = if greedy {
+        (Vec::new(), Vec::new())
+    } else {
+        let qc = state.host_draft_qchosen.as_slice::<f32>(total)[3..total].to_vec();
+        let qp_all = state.host_draft_q_probs.as_slice::<f32>(total * TOPK_GPU);
+        let qi_all = state.host_draft_q_ids.as_slice::<i32>(total * TOPK_GPU);
+        let ql_all = state.host_draft_q_len.as_slice::<i32>(total);
+        let mut qv = Vec::with_capacity(ext_steps);
+        for s in 3..total {
+            let k = (ql_all[s] as usize).clamp(1, TOPK_GPU);
+            let mut dist = Vec::with_capacity(k);
+            for j in 0..k {
+                let p = qp_all[s * TOPK_GPU + j];
+                if p > 0.0 {
+                    dist.push((qi_all[s * TOPK_GPU + j] as u32, p));
+                }
+            }
+            qv.push(dist);
+        }
+        (qc, qv)
+    };
+    Ok(MtpDraftResult {
+        tokens,
+        p_max,
+        q_chosen,
+        q_probs,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2550,23 +3417,23 @@ pub fn forward_mtp_step(
             let is_lead = h_in_ptr == state.mtp_h_saved.ptr();
             if is_chained || is_lead {
                 {
-                    let s = state.host_small_in.as_mut_slice::<i32>(24);
+                    let s = state.host_small_in.as_mut_slice::<i32>(48);
                     for (i, &t) in ids.iter().enumerate() {
                         s[i] = t as i32;
                     }
                     for (i, p) in pos_3d.iter().enumerate() {
-                        s[6 + i * 3 + 0] = p[0];
-                        s[6 + i * 3 + 1] = p[1];
-                        s[6 + i * 3 + 2] = p[2];
+                        s[8 + i * 3 + 0] = p[0];
+                        s[8 + i * 3 + 1] = p[1];
+                        s[8 + i * 3 + 2] = p[2];
                     }
-                    s[22] = state.mtp_kv_pos as i32;
-                    s[23] = (state.mtp_kv_pos + m - 1) as i32;
+                    s[32] = state.mtp_kv_pos as i32;
+                    s[33] = (state.mtp_kv_pos + m - 1) as i32;
                 }
-                let s = state.host_small_in.as_slice::<i32>(24);
+                let s = state.host_small_in.as_slice::<i32>(48);
                 hip.upload_async(&state.tokens_dev, &s[0..m])?;
-                hip.upload_async(&state.pos_3d_dev, &s[6..6 + m * 3])?;
-                hip.upload_async(&state.mtp_kv_pos_dev, &s[22..23])?;
-                hip.upload_async(&state.mtp_last_kv_pos_dev, &s[23..24])?;
+                hip.upload_async(&state.pos_3d_dev, &s[8..8 + m * 3])?;
+                hip.upload_async(&state.mtp_kv_pos_dev, &s[32..33])?;
+                hip.upload_async(&state.mtp_last_kv_pos_dev, &s[33..34])?;
 
                 let (slot, mtp_splits) = splitk_tier_and_splits(state.mtp_kv_pos + m - 1);
                 let tail = if use_gpu_topk {

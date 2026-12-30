@@ -10,13 +10,17 @@ mod vision;
 use crate::gguf::GgufFile;
 use crate::hip::{HipContext, arg_ptr};
 use crate::model::{
-    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, TOPK_GPU, argmax_logits_gpu,
-    decode_step_m1, draft_prompt_lookup, draft_prompt_lookup_strong, forward_mtp_step,
-    forward_trunk_from_x, launch_embed_tokens, launch_pq2_matmul, launch_topk32,
+    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, SamplingParamsDev, TOPK_GPU,
+    argmax_logits_gpu, choose_stage2_ext, decode_step_m1, draft_prompt_lookup,
+    draft_prompt_lookup_strong, forward_mtp_step, forward_trunk_from_x, launch_embed_tokens,
+    launch_pq2_matmul, launch_topk32, launch_topk32_full, mtp_draft_stage1, mtp_draft_stage2,
     register_all_kernels, topk32_logits_gpu, verify_batch_mtp,
 };
-use crate::repack::pack_pq2_word;
-use crate::sampler::{Sampler, SamplerConfig};
+use crate::repack::{
+    WeightPack, decode_pq2_block_128, decode_ptq1_gguf_block_128, encode_4trits, encode_5trits,
+    pack_pq2_word, pack_ptq1_row_blk_26, pack_ptq1_tile_blk_row, unpack_ptq1_tile_blk_row,
+};
+use crate::sampler::{PRESENCE_BITMAP_WORDS, Sampler, SamplerConfig, philox4x32_10_f32};
 use crate::tokenizer::Tokenizer;
 use crate::vision::VisionEncoder;
 use half::f16;
@@ -39,8 +43,10 @@ struct CliArgs {
     top_k: usize,
     top_p: f32,
     min_p: f32,
+    presence_penalty: f32,
     seed: u64,
     mtp_draft: usize,
+    max_verify_m: usize,
     lookup_draft: usize,
     use_graph: bool,
     fp32_ssm: bool,
@@ -53,6 +59,7 @@ struct CliArgs {
     serve_addr: Option<String>,
     ctx_len_set: bool,
     max_tokens_set: bool,
+    weight_pack: WeightPack,
 }
 
 fn parse_args() -> CliArgs {
@@ -69,8 +76,10 @@ fn parse_args() -> CliArgs {
         top_k: 20,
         top_p: 0.95,
         min_p: 0.05,
+        presence_penalty: 0.0,
         seed: 42,
         mtp_draft: 3,
+        max_verify_m: 6,
         lookup_draft: 0,
         use_graph: true,
         fp32_ssm: true,
@@ -83,6 +92,7 @@ fn parse_args() -> CliArgs {
         serve_addr: None,
         ctx_len_set: false,
         max_tokens_set: false,
+        weight_pack: WeightPack::Ptq1_0,
     };
 
     let args: Vec<String> = std::env::args().collect();
@@ -102,6 +112,17 @@ fn parse_args() -> CliArgs {
             }
             "--no-vision" => {
                 cfg.no_vision = true;
+            }
+            "--weight-pack" => {
+                i += 1;
+                cfg.weight_pack = match args[i].as_str() {
+                    "ptq1_0" | "ptq1" => WeightPack::Ptq1_0,
+                    "pq2_0" | "pq2" => WeightPack::Pq2_0,
+                    other => {
+                        eprintln!("Invalid --weight-pack '{other}' (expected ptq1_0 or pq2_0)");
+                        std::process::exit(1);
+                    }
+                };
             }
             "--image" => {
                 i += 1;
@@ -148,6 +169,17 @@ fn parse_args() -> CliArgs {
             "--min-p" => {
                 i += 1;
                 cfg.min_p = args[i].parse().expect("invalid --min-p");
+            }
+            "--presence-penalty" => {
+                i += 1;
+                cfg.presence_penalty = args[i].parse().expect("invalid --presence-penalty");
+            }
+            "--max-verify-m" => {
+                i += 1;
+                cfg.max_verify_m = args[i]
+                    .parse::<usize>()
+                    .expect("invalid --max-verify-m")
+                    .clamp(4, MAX_MTP_DRAFT + 1);
             }
             "--seed" => {
                 i += 1;
@@ -261,6 +293,7 @@ fn parse_args() -> CliArgs {
                      \t--no-graph               Disable HIP Graph capture/replay\n\
                      \t--fp32-ssm               Use lossless FP32 GDN SSM state (default)\n\
                      \t--fp16-ssm               Opt-in to factorized FP16 (S=c*U) GDN SSM state (alias: --fp16-ssdm)\n\
+                     \t--weight-pack <FMT>      GPU VRAM weight pack: ptq1_0 (default, -17.65% BW/VRAM) or pq2_0\n\
                      \t--think                  Enable <think> reasoning block\n\
                      \t--raw                    Send prompt verbatim without chat template (CLI mode)\n\
                      \t--serve [HOST:PORT]      Start OpenAI-compatible HTTP server (default mode: 127.0.0.1:8080)\n\
@@ -357,6 +390,7 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
         scales: sc_dev,
         k,
         n,
+        pack: WeightPack::Pq2_0,
     };
 
     for test_m in [1usize, 2, 3, 4, 5, m] {
@@ -396,6 +430,177 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
             .fold(0.0f32, f32::max);
         println!("  pq2_0_sk3(M={test_m:2})    max_abs_err = {err:.2e}");
         assert!(err < 1e-4, "pq2_0_sk3(M={test_m}) failed: err={err}");
+    }
+
+    // Exact bit-for-bit unpack parity between PQ2_0 and repacked PTQ1_0 across EVERY tensor width (5120, 6144, 17408),
+    // plus native GGML_TYPE_PTQ1_0 (type 143) 28-byte block decode round-trip!
+    for &width in &[5120usize, 6144, 17408] {
+        let nb_w = width / 128;
+        let mut tile_buf = vec![0u8; nb_w * 416];
+        for r16 in 0..16usize {
+            for b in 0..nb_w {
+                let mut blk34 = [0u8; 34];
+                let d_bits = f16::from_f32(0.02 + ((r16 * nb_w + b) % 97) as f32 * 0.003).to_bits();
+                blk34[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                for byte_i in 0..32 {
+                    let mut packed = 0u8;
+                    for j in 0..4 {
+                        let q = (next_u32() % 3) as u8;
+                        packed |= q << (j * 2);
+                    }
+                    blk34[2 + byte_i] = packed;
+                }
+                let (d_pq2, trits_pq2) = decode_pq2_block_128(&blk34);
+                assert_eq!(d_pq2, d_bits);
+                pack_ptq1_tile_blk_row(&trits_pq2, &mut tile_buf[b * 416..(b + 1) * 416], r16);
+                let trits_unpacked = unpack_ptq1_tile_blk_row(&tile_buf[b * 416..(b + 1) * 416], r16);
+                assert_eq!(
+                    trits_pq2, trits_unpacked,
+                    "PTQ1_0 bit-for-bit unpack mismatch at width={width}, r16={r16}, b={b}"
+                );
+                // Also verify native GGML_TYPE_PTQ1_0 (28-byte block: qs[24], qh[2], d) round-trip
+                let mut blk28 = [0u8; 28];
+                for m_i in 0..16 {
+                    blk28[m_i] = encode_5trits(
+                        trits_pq2[m_i], trits_pq2[16 + m_i], trits_pq2[32 + m_i],
+                        trits_pq2[48 + m_i], trits_pq2[64 + m_i],
+                    );
+                }
+                for m_i in 0..8 {
+                    blk28[16 + m_i] = encode_5trits(
+                        trits_pq2[80 + m_i], trits_pq2[88 + m_i], trits_pq2[96 + m_i],
+                        trits_pq2[104 + m_i], trits_pq2[112 + m_i],
+                    );
+                }
+                for m_i in 0..2 {
+                    blk28[24 + m_i] = encode_4trits(
+                        trits_pq2[120 + m_i], trits_pq2[122 + m_i],
+                        trits_pq2[124 + m_i], trits_pq2[126 + m_i],
+                    );
+                }
+                blk28[26..28].copy_from_slice(&d_bits.to_le_bytes());
+                let (d_ptq1, trits_gguf) = decode_ptq1_gguf_block_128(&blk28);
+                assert_eq!(d_ptq1, d_bits);
+                assert_eq!(trits_pq2, trits_gguf, "Native GGML_TYPE_PTQ1_0 decode mismatch at width={width}");
+            }
+        }
+    }
+    println!("  ptq1_0_unpack_parity(K=5120, 6144, 17408 + GGUF type 143) = EXACT BIT MATCH");
+
+    // Verify ALL GPU PTQ1_0 matmul kernels (M=1..5, M=16, M=72, SK3, LUT, SMEM-M1, LDS-WMMA) & embed against CPU ref!
+    {
+        let mut ptq1_qs = vec![0u8; (n / 16) * nb * 416];
+        for row in 0..n {
+            let tile = row / 16;
+            let r16 = row % 16;
+            for b in 0..nb {
+                let d_exact = f16::from_bits(sc_f16[(tile * nb + b) * 16 + r16]).to_f32();
+                let mut trits = [0u8; 128];
+                for j in 0..128 {
+                    let v = w_f32[row * k + b * 128 + j] / d_exact;
+                    trits[j] = if v < -0.5 { 0 } else if v > 0.5 { 2 } else { 1 };
+                }
+                pack_ptq1_tile_blk_row(
+                    &trits,
+                    &mut ptq1_qs[(tile * nb + b) * 416..(tile * nb + b + 1) * 416],
+                    r16,
+                );
+            }
+        }
+        let ptq1_qs_dev = hip.alloc(ptq1_qs.len())?;
+        hip.upload(&ptq1_qs_dev, &ptq1_qs)?;
+        let ptq1_sc_dev = hip.alloc(sc_f16.len() * 2)?;
+        hip.upload(&ptq1_sc_dev, &sc_f16)?;
+        let w_ptq1 = crate::repack::Pq2GpuMatrix {
+            qs: ptq1_qs_dev,
+            scales: ptq1_sc_dev,
+            k,
+            n,
+            pack: WeightPack::Ptq1_0,
+        };
+        for test_m in [1usize, 2, 3, 4, 5, 6, 7, 16, m] {
+            launch_pq2_matmul(hip, &w_ptq1, x_dev.ptr(), ptr::null_mut(), out_dev.ptr(), test_m)?;
+            let mut out_gpu = vec![0.0f32; test_m * n];
+            hip.download(&mut out_gpu, &out_dev)?;
+            let err = out_gpu
+                .iter()
+                .zip(c_ref[..test_m * n].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            println!("  ptq1_0_matmul(M={test_m:2}) max_abs_err = {err:.2e}");
+            assert!(err < 1e-4, "ptq1_0_matmul(M={test_m}) failed: err={err}");
+        }
+        let part_dev7 = hip.alloc(3 * 7 * n * 4)?;
+        for test_m in [4usize, 5, 6, 7] {
+            let mut qs_p = w_ptq1.qs.ptr();
+            let mut sc_p = w_ptq1.scales.ptr();
+            let mut x_p = x_dev.ptr();
+            let mut part_p = part_dev7.ptr();
+            let mut res_p: *mut std::ffi::c_void = ptr::null_mut();
+            let mut out_p = out_dev.ptr();
+            let mut ki = k as i32;
+            let mut ni = n as i32;
+            let mut mi = test_m as i32;
+            let kname = match test_m {
+                4 => "ptq1_0_gemv_sk3_m4",
+                5 => "ptq1_0_gemv_sk3_m5",
+                6 => "ptq1_0_gemv_sk3_m6",
+                7 => "ptq1_0_gemv_sk3_m7",
+                _ => unreachable!(),
+            };
+            let mut a1 = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut part_p), arg_ptr(&mut ki), arg_ptr(&mut ni)];
+            hip.launch(hip.kernel(kname), (((n + 31) / 32) as u32, 3, 1), (128, 1, 1), 0, &mut a1)?;
+            let mut a2 = [arg_ptr(&mut part_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+            hip.launch(hip.kernel("pq2_0_gemv_sk3_reduce"), (((n + 255) / 256) as u32, test_m as u32, 1), (256, 1, 1), 0, &mut a2)?;
+            let mut out_gpu = vec![0.0f32; test_m * n];
+            hip.download(&mut out_gpu, &out_dev)?;
+            let err = out_gpu.iter().zip(c_ref[..test_m * n].iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            println!("  ptq1_0_sk3(M={test_m:2})    max_abs_err = {err:.2e}");
+            assert!(err < 1e-4, "ptq1_0_sk3(M={test_m}) failed: err={err}");
+        }
+        // Verify embed_ptq1_0_inv_hadamard matches embed_pq2_0_inv_hadamard bit-for-bit!
+        let emb_n = 4usize;
+        let emb_nb = 5120 / 128;
+        let mut eq_pq2 = vec![0u32; emb_n * (5120 / 16)];
+        let mut eq_ptq1 = vec![0u8; emb_n * emb_nb * 26];
+        let mut esc = vec![0u16; emb_n * emb_nb];
+        for tok in 0..emb_n {
+            for b in 0..emb_nb {
+                esc[tok * emb_nb + b] = f16::from_f32(0.04 + (tok + b) as f32 * 0.001).to_bits();
+                let mut trits = [0u8; 128];
+                for u in 0..8 {
+                    let mut raw = 0u32;
+                    for j in 0..16 {
+                        let q = next_u32() % 3;
+                        trits[u * 16 + j] = q as u8;
+                        raw |= q << (j * 2);
+                    }
+                    eq_pq2[tok * (5120 / 16) + b * 8 + u] = pack_pq2_word(raw);
+                }
+                pack_ptq1_row_blk_26(&trits, &mut eq_ptq1[(tok * emb_nb + b) * 26..(tok * emb_nb + b + 1) * 26]);
+            }
+        }
+        let eq_pq2_d = hip.alloc(eq_pq2.len() * 4)?; hip.upload(&eq_pq2_d, &eq_pq2)?;
+        let eq_ptq1_d = hip.alloc(eq_ptq1.len())?; hip.upload(&eq_ptq1_d, &eq_ptq1)?;
+        let esc_d = hip.alloc(esc.len() * 2)?; hip.upload(&esc_d, &esc)?;
+        let signs_h: Vec<f32> = (0..5120).map(|i| if (i * 17 + 3) % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let signs_d = hip.alloc(5120 * 4)?; hip.upload(&signs_d, &signs_h)?;
+        let toks_h = [0i32, 1, 2, 3];
+        let toks_d = hip.alloc(4 * 4)?; hip.upload(&toks_d, &toks_h)?;
+        let out_e1 = hip.alloc_zeroed(4 * 5120 * 4)?;
+        let out_e2 = hip.alloc_zeroed(4 * 5120 * 4)?;
+        let mut hdim = 5120i32;
+        let mut p1 = eq_pq2_d.ptr(); let mut ps = esc_d.ptr(); let mut psg = signs_d.ptr(); let mut pt = toks_d.ptr(); let mut po1 = out_e1.ptr();
+        let mut ae1 = [arg_ptr(&mut p1), arg_ptr(&mut ps), arg_ptr(&mut psg), arg_ptr(&mut pt), arg_ptr(&mut po1), arg_ptr(&mut hdim)];
+        hip.launch(hip.kernel("embed_pq2_0_inv_hadamard"), (5, 4, 1), (256, 1, 1), 0, &mut ae1)?;
+        let mut p2 = eq_ptq1_d.ptr(); let mut po2 = out_e2.ptr();
+        let mut ae2 = [arg_ptr(&mut p2), arg_ptr(&mut ps), arg_ptr(&mut psg), arg_ptr(&mut pt), arg_ptr(&mut po2), arg_ptr(&mut hdim)];
+        hip.launch(hip.kernel("embed_ptq1_0_inv_hadamard"), (5, 4, 1), (256, 1, 1), 0, &mut ae2)?;
+        let mut h_e1 = vec![0.0f32; 4 * 5120]; hip.download(&mut h_e1, &out_e1)?;
+        let mut h_e2 = vec![0.0f32; 4 * 5120]; hip.download(&mut h_e2, &out_e2)?;
+        let emb_err = h_e1.iter().zip(h_e2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("  embed_ptq1_0_inv_hadamard(M=4) max_diff_vs_pq2 = {emb_err:.2e}");
+        assert_eq!(emb_err, 0.0, "embed_ptq1_0 mismatch: {emb_err}");
     }
 
     // Test BF16 64x64 WMMA with K=80 (non-multiple of 32, multiple of 16 -> tests k_rem=16 tail!)
@@ -534,6 +739,232 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
             }
         }
         println!("  topk32_vocab_f32(3 rows: fast + LDS fallback + >1024 fallback) = EXACT BIT MATCH");
+    }
+
+    // Test GPU Philox4x32-10 stochastic topk32 sampling + speculative presence_penalty parity
+    // under both PrismML stochastic configs:
+    //   (A) temp=0.7, top_p=0.80, top_k=20, presence_penalty=1.5
+    //   (B) temp=1.0, top_p=0.95, top_k=20, presence_penalty=0.0
+    {
+        let mut h_logits = vec![0.0f32; N_VOCAB];
+        for i in 0..N_VOCAB {
+            h_logits[i] = ((next_u32() % 100_000) as f32 - 50_000.0) * 1e-4;
+        }
+        let hot_ids: [usize; 24] = [
+            17, 1024, 5000, 9999, 12345, 22222, 33333, 44444, 55555, 66666, 77777, 88888,
+            99999, 111111, 122222, 133333, 144444, 155555, 166666, 177777, 188888, 199999,
+            210000, 220000,
+        ];
+        for (rank, &id) in hot_ids.iter().enumerate() {
+            h_logits[id] = 12.0 - (rank as f32) * 0.12;
+        }
+        let logits_dev = hip.alloc(N_VOCAB * 4)?;
+        hip.upload(&logits_dev, &h_logits)?;
+        let tv_dev = hip.alloc_zeroed(TOPK_GPU * 4)?;
+        let ti_dev = hip.alloc_zeroed(TOPK_GPU * 4)?;
+        let bm_dev = hip.alloc_zeroed(PRESENCE_BITMAP_WORDS * 4)?;
+        let sp_dev = hip.alloc_zeroed(64)?;
+        let spec_dev = hip.alloc_zeroed(8 * 4)?;
+        let dt_dev = hip.alloc_zeroed(8 * 4)?;
+        let dp_dev = hip.alloc_zeroed(8 * 4)?;
+        let dq_dev = hip.alloc_zeroed(8 * 4)?;
+        let qp_dev = hip.alloc_zeroed(6 * TOPK_GPU * 4)?;
+        let qi_dev = hip.alloc_zeroed(6 * TOPK_GPU * 4)?;
+        let ql_dev = hip.alloc_zeroed(6 * 4)?;
+        let nt_dev = hip.alloc_zeroed(16)?;
+        let kvp_dev = hip.alloc_zeroed(16)?;
+        let lkvp_dev = hip.alloc_zeroed(16)?;
+        hip.sync()?;
+
+        let committed_init: [u32; 3] = [hot_ids[0] as u32, hot_ids[2] as u32, hot_ids[5] as u32];
+        {
+            let mut bp = bm_dev.ptr();
+            let mut t0 = committed_init[0] as i32;
+            let mut t1 = committed_init[1] as i32;
+            let mut t2 = committed_init[2] as i32;
+            let mut neg = -1i32;
+            let mut cnt = 3i32;
+            let mut args = [
+                arg_ptr(&mut bp),
+                arg_ptr(&mut t0),
+                arg_ptr(&mut t1),
+                arg_ptr(&mut t2),
+                arg_ptr(&mut neg),
+                arg_ptr(&mut neg),
+                arg_ptr(&mut neg),
+                arg_ptr(&mut neg),
+                arg_ptr(&mut cnt),
+            ];
+            hip.launch(hip.kernel("presence_bitmap_set_tokens"), (1, 1, 1), (32, 1, 1), 0, &mut args)?;
+        }
+
+        let configs = [
+            SamplerConfig { temperature: 0.7, top_k: 20, top_p: 0.80, min_p: 0.0, presence_penalty: 1.5, seed: 1337 },
+            SamplerConfig { temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0, seed: 4242 },
+        ];
+        for (ci, cfg_s) in configs.iter().enumerate() {
+            let mut cpu_sampler = Sampler::new(*cfg_s);
+            for &t in &committed_init {
+                cpu_sampler.mark_present(t);
+            }
+            let sp = SamplingParamsDev::from_config(cfg_s, 7 + ci as u32);
+            hip.upload(&sp_dev, &[sp])?;
+            hip.upload(&kvp_dev, &[100i32])?;
+            hip.upload(&lkvp_dev, &[100i32])?;
+
+            let mut cpu_spec: Vec<u32> = Vec::new();
+            for step in 0..3usize {
+                launch_topk32_full(
+                    hip,
+                    logits_dev.ptr(),
+                    tv_dev.ptr(),
+                    ti_dev.ptr(),
+                    1,
+                    bm_dev.ptr(),
+                    sp_dev.ptr(),
+                    spec_dev.ptr(),
+                    step as i32,
+                )?;
+                let mut tv = tv_dev.ptr();
+                let mut ti = ti_dev.ptr();
+                let mut spp = sp_dev.ptr();
+                let mut dt = dt_dev.ptr();
+                let mut dp = dp_dev.ptr();
+                let mut dq = dq_dev.ptr();
+                let mut qp = qp_dev.ptr();
+                let mut qi = qi_dev.ptr();
+                let mut ql = ql_dev.ptr();
+                let mut st = spec_dev.ptr();
+                let mut nt = nt_dev.ptr();
+                let mut kvp = kvp_dev.ptr();
+                let mut lkvp = lkvp_dev.ptr();
+                let mut dstep = step as i32;
+                let mut sargs = [
+                    arg_ptr(&mut tv), arg_ptr(&mut ti), arg_ptr(&mut spp),
+                    arg_ptr(&mut dt), arg_ptr(&mut dp), arg_ptr(&mut dq),
+                    arg_ptr(&mut qp), arg_ptr(&mut qi), arg_ptr(&mut ql),
+                    arg_ptr(&mut st), arg_ptr(&mut nt), arg_ptr(&mut kvp),
+                    arg_ptr(&mut lkvp), arg_ptr(&mut dstep),
+                ];
+                hip.launch(hip.kernel("topk32_sample_draft_step_f32"), (1, 1, 1), (32, 1, 1), 0, &mut sargs)?;
+
+                let mut g_tok = [0i32; 6];
+                let mut g_pmax = [0.0f32; 6];
+                let mut g_qch = [0.0f32; 6];
+                let mut g_qp = vec![0.0f32; 6 * TOPK_GPU];
+                let mut g_qi = vec![0i32; 6 * TOPK_GPU];
+                let mut g_ql = [0i32; 6];
+                let mut g_kvp = [0i32; 1];
+                hip.download(&mut g_tok, &dt_dev)?;
+                hip.download(&mut g_pmax, &dp_dev)?;
+                hip.download(&mut g_qch, &dq_dev)?;
+                hip.download(&mut g_qp, &qp_dev)?;
+                hip.download(&mut g_qi, &qi_dev)?;
+                hip.download(&mut g_ql, &ql_dev)?;
+                hip.download(&mut g_kvp, &kvp_dev)?;
+
+                assert_eq!(g_kvp[0], 101 + step as i32, "GPU mtp_kv_pos increment mismatch");
+                let cpu_q = cpu_sampler.filtered_probs_with_spec(&h_logits, &cpu_spec);
+                let g_k = g_ql[step] as usize;
+                assert_eq!(g_k, cpu_q.len(), "GPU Philox topk32 q_len mismatch (cfg {ci} step {step})");
+                for j in 0..g_k {
+                    assert_eq!(g_qi[step * TOPK_GPU + j] as u32, cpu_q[j].0, "q_id mismatch");
+                    assert!((g_qp[step * TOPK_GPU + j] - cpu_q[j].1).abs() < 1e-5, "q_prob mismatch");
+                }
+                assert!((g_pmax[step] - cpu_q[0].1).abs() < 1e-5, "p_max mismatch");
+
+                let r = philox4x32_10_f32(sp.seed_lo, sp.seed_hi, sp.counter_base, step as u32);
+                let mut rem = r;
+                let mut cpu_chosen = cpu_q[0].0;
+                let mut cpu_qch = cpu_q[0].1;
+                for &(id, p) in &cpu_q {
+                    rem -= p;
+                    if rem <= 0.0 {
+                        cpu_chosen = id;
+                        cpu_qch = p;
+                        break;
+                    }
+                }
+                assert_eq!(g_tok[step] as u32, cpu_chosen, "GPU vs CPU Philox sampled token mismatch!");
+                assert!((g_qch[step] - cpu_qch).abs() < 1e-5, "q_chosen mismatch");
+                cpu_spec.push(cpu_chosen);
+            }
+        }
+        let mut bm_after = vec![0u32; PRESENCE_BITMAP_WORDS];
+        hip.download(&mut bm_after, &bm_dev)?;
+        let mut bm_expected = vec![0u32; PRESENCE_BITMAP_WORDS];
+        for &t in &committed_init {
+            bm_expected[(t as usize) >> 5] |= 1u32 << (t & 31);
+        }
+        assert_eq!(bm_after, bm_expected, "presence_bitmap_dev mutated during speculative draft!");
+        println!("  gpu_philox_topk32 + speculative presence_penalty(1.5 & 0.0) = EXACT BIT MATCH (0 bitmap mutation)");
+
+        for (label, cfg_l) in [
+            ("temp=0.7/top_p=0.80/top_k=20/pp=1.5", configs[0]),
+            ("temp=1.0/top_p=0.95/top_k=20/pp=0.0", configs[1]),
+        ] {
+            let mut s_lev = Sampler::new(cfg_l);
+            for &t in &committed_init {
+                s_lev.mark_present(t);
+            }
+            let mut target_logits = h_logits.clone();
+            let mut draft_logits = h_logits.clone();
+            for (rank, &id) in hot_ids.iter().enumerate() {
+                draft_logits[id] += ((rank as f32 * 1.7).sin()) * 0.45;
+                target_logits[id] += ((rank as f32 * 2.3).cos()) * 0.35;
+            }
+            let spec_tok = [hot_ids[1] as u32];
+            let p_dist = s_lev.filtered_probs_with_spec(&target_logits, &spec_tok);
+            let q_dist = s_lev.filtered_probs_with_spec(&draft_logits, &spec_tok);
+            // Extract top-32 penalized target logits once via GPU topk32_vocab_f32 (just like live verify!)
+            hip.upload(&logits_dev, &target_logits)?;
+            let sp_l = SamplingParamsDev::from_config(&cfg_l, 99);
+            hip.upload(&sp_dev, &[sp_l])?;
+            hip.upload(&spec_dev, &[spec_tok[0] as i32])?;
+            launch_topk32_full(
+                hip,
+                logits_dev.ptr(),
+                tv_dev.ptr(),
+                ti_dev.ptr(),
+                1,
+                bm_dev.ptr(),
+                sp_dev.ptr(),
+                spec_dev.ptr(),
+                1,
+            )?;
+            let mut tv_h = vec![0.0f32; TOPK_GPU];
+            let mut ti_h = vec![0i32; TOPK_GPU];
+            hip.download(&mut tv_h, &tv_dev)?;
+            hip.download(&mut ti_h, &ti_dev)?;
+
+            let n_trials = 200_000usize;
+            let mut counts = std::collections::HashMap::<u32, usize>::new();
+            for _ in 0..n_trials {
+                let d = s_lev.sample_from_probs(&q_dist);
+                let out = match s_lev.verify_draft_stochastic_from_topk(
+                    &tv_h,
+                    &ti_h,
+                    d,
+                    Some(&q_dist),
+                ) {
+                    None => d,
+                    Some(repl) => repl,
+                };
+                *counts.entry(out).or_insert(0) += 1;
+            }
+            let mut tvd = 0.0f64;
+            for &(id, pi) in &p_dist {
+                let emp = *counts.get(&id).unwrap_or(&0) as f64 / n_trials as f64;
+                tvd += 0.5 * (emp - pi as f64).abs();
+            }
+            for (&id, &c) in &counts {
+                if !p_dist.iter().any(|&(pid, _)| pid == id) {
+                    panic!("Leviathan emitted out-of-support token {id} ({c} times) for {label}");
+                }
+            }
+            println!("  leviathan_rejection({label}, N={n_trials}) TVD = {tvd:.4} (exact marginal)");
+            assert!(tvd < 0.008, "Leviathan TVD too high for {label}: {tvd}");
+        }
     }
 
     // Test full_attn_flash_prefill_q8 (BK=32, 12-wave D-split=2) against exact CPU FP32 Q8_0 reference!
@@ -768,6 +1199,90 @@ fn run_self_test(hip: &HipContext) -> Result<(), String> {
         }
         println!("  full_attn_flash_prefill_q8_splitk(M=37, kv=113..150, splits=7) max_abs_err = {max_err_sk_cpu:.2e} (vs 1-split GPU: {max_err_sk_vs_1s:.2e})");
         assert!(max_err_sk_cpu < 5e-3 && max_err_sk_vs_1s < 1e-3, "full_attn_flash_prefill_q8_splitk failed: cpu={max_err_sk_cpu}, vs1s={max_err_sk_vs_1s}");
+
+        // Verify Split-K WMMA decode attention (wmma_g1 M=2, wmma_g2 M=4/5, wmma_g3 M=6/7)
+        // against exact CPU FP32 reference across full tiles, partial tails, causal boundary & empty splits!
+        let mut q_dec_f = vec![0.0f32; 7 * 24 * 256];
+        for i in 0..q_dec_f.len() {
+            q_dec_f[i] = ((next_u32() % 2000) as f32 - 1000.0) * 0.002;
+        }
+        let q_dec_dev = hip.alloc(q_dec_f.len() * 4)?;
+        hip.upload(&q_dec_dev, &q_dec_f)?;
+        let po_dec_dev = hip.alloc_zeroed(7 * 24 * 128 * 256 * 4)?;
+        let pml_dec_dev = hip.alloc_zeroed(7 * 24 * 128 * 2 * 4)?;
+        let out_dec_dev = hip.alloc_zeroed(7 * 24 * 256 * 4)?;
+        hip.sync()?;
+
+        let kv_dec = 137usize;
+        hip.upload(&kvp_dev, &[kv_dec as i32])?;
+        for &(m_dec, ns_dec, wk_name, wthr) in &[
+            (2usize, 5i32, "full_attn_gqa_splitk_wmma_g1", 128u32),
+            (4usize, 7i32, "full_attn_gqa_splitk_wmma_g2", 256u32),
+            (5usize, 7i32, "full_attn_gqa_splitk_wmma_g2", 256u32),
+            (6usize, 7i32, "full_attn_gqa_splitk_wmma_g3", 384u32),
+            (7usize, 7i32, "full_attn_gqa_splitk_wmma_g3", 384u32),
+        ] {
+            let mut qp = q_dec_dev.ptr();
+            let mut kc = kq_sk_dev.ptr();
+            let mut ks = ks_sk_dev.ptr();
+            let mut vc = vq_sk_dev.ptr();
+            let mut vs = vs_sk_dev.ptr();
+            let mut po = po_dec_dev.ptr();
+            let mut pml = pml_dec_dev.ptr();
+            let mut kvpp = kvp_dev.ptr();
+            let mut ns_i = ns_dec;
+            let mut mc_i = max_ctx_sk as i32;
+            let mut mi_i = m_dec as i32;
+            let mut a1 = [
+                arg_ptr(&mut qp), arg_ptr(&mut kc), arg_ptr(&mut ks),
+                arg_ptr(&mut vc), arg_ptr(&mut vs), arg_ptr(&mut po), arg_ptr(&mut pml),
+                arg_ptr(&mut kvpp), arg_ptr(&mut ns_i), arg_ptr(&mut mc_i), arg_ptr(&mut mi_i),
+            ];
+            hip.launch(hip.kernel(wk_name), (4, ns_dec as u32, 1), (wthr, 1, 1), 0, &mut a1)?;
+            let mut op = out_dec_dev.ptr();
+            let mut a2 = [arg_ptr(&mut po), arg_ptr(&mut pml), arg_ptr(&mut op), arg_ptr(&mut ns_i)];
+            hip.launch(hip.kernel("full_attn_gqa_splitk_reduce"), (24, m_dec as u32, 1), (256, 1, 1), 0, &mut a2)?;
+
+            let mut out_gpu_dec = vec![0.0f32; m_dec * 24 * 256];
+            hip.download(&mut out_gpu_dec, &out_dec_dev)?;
+
+            let mut max_err_dec = 0.0f32;
+            for m_i in 0..m_dec {
+                let causal_end = kv_dec + m_i + 1;
+                for qh in 0..24usize {
+                    let kvh = qh / 6;
+                    let mut scores = vec![0.0f32; causal_end];
+                    let mut smax = f32::NEG_INFINITY;
+                    for t in 0..causal_end {
+                        let hpos = kvh * max_ctx_sk + t;
+                        let mut dot = 0.0f32;
+                        for d in 0..256usize {
+                            let kf = (k_q8_sk[hpos * 256 + d] as f32) * f16::from_bits(k_sc_sk[hpos * 8 + d / 32]).to_f32();
+                            dot += (q_dec_f[(m_i * 24 + qh) * 256 + d] * 0.0625) * kf;
+                        }
+                        scores[t] = dot;
+                        if dot > smax { smax = dot; }
+                    }
+                    let mut lsum = 0.0f32;
+                    let mut o_ref = [0.0f32; 256];
+                    for t in 0..causal_end {
+                        let p = (scores[t] - smax).exp();
+                        lsum += p;
+                        let hpos = kvh * max_ctx_sk + t;
+                        for d in 0..256usize {
+                            let vf = (v_q8_sk[hpos * 256 + d] as f32) * f16::from_bits(v_sc_sk[hpos * 8 + d / 32]).to_f32();
+                            o_ref[d] += p * vf;
+                        }
+                    }
+                    for d in 0..256usize {
+                        let e = (out_gpu_dec[(m_i * 24 + qh) * 256 + d] - o_ref[d] / lsum).abs();
+                        if e > max_err_dec { max_err_dec = e; }
+                    }
+                }
+            }
+            println!("  {wk_name}(M={m_dec}, kv={kv_dec}, splits={ns_dec}) max_abs_err = {max_err_dec:.2e}");
+            assert!(max_err_dec < 5e-3, "{wk_name}(M={m_dec}) failed: max_abs_err={max_err_dec}");
+        }
     }
 
     // Test q4_0_gemm_wmma (M=72, K=128, N=144) against exact CPU Q4_0 reference
@@ -845,6 +1360,7 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             scales: hip.alloc_zeroed(34816 * (5120 / 128) * 2)?,
             k: 5120,
             n: 34816,
+            pack: WeightPack::Pq2_0,
         };
         let x_warm = hip.alloc_zeroed(480 * 5120 * 2)?;
         let out_warm = hip.alloc_zeroed(480 * 34816 * 4)?;
@@ -857,7 +1373,7 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
         let w_bytes = n * (k / 16) * 4 + n * (k / 128) * 2;
         let qs = hip.alloc_zeroed(n * (k / 16) * 4)?;
         let sc = hip.alloc_zeroed(n * (k / 128) * 2)?;
-        let w = crate::repack::Pq2GpuMatrix { qs, scales: sc, k, n };
+        let w = crate::repack::Pq2GpuMatrix { qs, scales: sc, k, n, pack: WeightPack::Pq2_0 };
         let x = hip.alloc_zeroed(480 * k * 2)?;
         let out = hip.alloc_zeroed(480 * n * 4)?;
 
@@ -919,6 +1435,124 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             }
         }
     }
+
+    // Profile PTQ1_0 (SMEM-SWAR M=1..7 + SK3 + WMMA) side-by-side against PQ2_0!
+    println!("\n[profile] PTQ1_0 (448 B/tile, -17.65% BW) vs PQ2_0 (544 B/tile) Microbenchmark (M=1,4,5,6,7,480):");
+    let mut ptq1_ms_total = [0.0f64; 6]; // M=1, M=4, M=5, M=6, M=7, M=480
+    let mut ptq1_wmma_m67 = [0.0f64; 2]; // M=6, M=7 via ptq1_0_gemm_wmma_m16
+    let ptq1_shapes: &[(&str, usize, usize, usize)] = &[
+        ("ffn_gate_up (5120->34816)", 5120, 34816, 64),
+        ("ffn_down    (17408->5120)", 17408, 5120, 64),
+        ("gdn_qkv_z   (5120->16384)", 5120, 16384, 48),
+        ("attn_qkv    (5120->14336)", 5120, 14336, 16),
+        ("out_proj    (6144->5120)", 6144, 5120, 64),
+        ("lm_head     (5120->248320)", 5120, 248320, 1),
+    ];
+    for &(name, k, n, count) in ptq1_shapes {
+        let nb = k / 128;
+        let q_bytes = (n / 16) * nb * 416;
+        let s_bytes = n * nb * 2;
+        let w_bytes = q_bytes + s_bytes;
+        let qs = hip.alloc_zeroed(q_bytes)?;
+        let sc = hip.alloc_zeroed(s_bytes)?;
+        let w = crate::repack::Pq2GpuMatrix { qs, scales: sc, k, n, pack: WeightPack::Ptq1_0 };
+        let x = hip.alloc_zeroed(480 * k * 2)?;
+        let out = hip.alloc_zeroed(480 * n * 4)?;
+        let part = hip.alloc_zeroed(3 * 7 * n * 4)?;
+        for (mi_idx, m) in [1usize, 4, 5, 6, 7, 480].into_iter().enumerate() {
+            for _ in 0..5 {
+                launch_pq2_matmul(hip, &w, x.ptr(), ptr::null_mut(), out.ptr(), m)?;
+            }
+            hip.sync()?;
+            let iters = if m >= 128 { 10 } else { 60 };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                launch_pq2_matmul(hip, &w, x.ptr(), ptr::null_mut(), out.ptr(), m)?;
+            }
+            hip.sync()?;
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let gbps = (w_bytes as f64) / (us * 1e3);
+            let tflops = (2.0 * m as f64 * k as f64 * n as f64) / (us * 1e6);
+            if mi_idx < 5 || !name.starts_with("lm_head") {
+                ptq1_ms_total[mi_idx] += (us * count as f64) / 1000.0;
+            }
+            println!(
+                "  [PTQ1] {name:28} M={m:3}: {us:7.1} us | {gbps:6.1} GB/s | {tflops:5.2} TFLOPS (x{count:2} = {:.2} ms)",
+                (us * count as f64) / 1000.0
+            );
+            let mut qs_p = w.qs.ptr(); let mut sc_p = w.scales.ptr(); let mut x_p = x.ptr();
+            let mut res_p: *mut std::ffi::c_void = ptr::null_mut(); let mut out_p = out.ptr();
+            let mut ki = k as i32; let mut ni = n as i32; let mut mi = m as i32;
+            if m == 6 || m == 7 {
+                let gx = ((n + 63) / 64) as u32;
+                for _ in 0..5 {
+                    let mut wa = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ki), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+                    hip.launch(hip.kernel("ptq1_0_gemm_wmma_m16"), (gx, 1, 1), (128, 1, 1), 0, &mut wa)?;
+                }
+                hip.sync()?;
+                let tw = Instant::now();
+                for _ in 0..iters {
+                    let mut wa = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ki), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+                    hip.launch(hip.kernel("ptq1_0_gemm_wmma_m16"), (gx, 1, 1), (128, 1, 1), 0, &mut wa)?;
+                }
+                hip.sync()?;
+                let us_w = tw.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                ptq1_wmma_m67[m - 6] += (us_w * count as f64) / 1000.0;
+                println!("  [PTQ1 WMMA16] {name:21} M={m:3}: {us_w:7.1} us (delta vs GEMV = {:+.1} us)", us_w - us);
+            }
+            if n == 5120 && (4..=7).contains(&m) {
+                let mut part_p = part.ptr();
+                let sk_name = match m {
+                    4 => "ptq1_0_gemv_sk3_m4",
+                    5 => "ptq1_0_gemv_sk3_m5",
+                    6 => "ptq1_0_gemv_sk3_m6",
+                    7 => "ptq1_0_gemv_sk3_m7",
+                    _ => unreachable!(),
+                };
+                for _ in 0..5 {
+                    let mut a1 = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut part_p), arg_ptr(&mut ki), arg_ptr(&mut ni)];
+                    hip.launch(hip.kernel(sk_name), ((n / 32) as u32, 3, 1), (128, 1, 1), 0, &mut a1)?;
+                    let mut a2 = [arg_ptr(&mut part_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+                    hip.launch(hip.kernel("pq2_0_gemv_sk3_reduce"), (((n + 255) / 256) as u32, m as u32, 1), (256, 1, 1), 0, &mut a2)?;
+                }
+                hip.sync()?;
+                let ta = Instant::now();
+                for _ in 0..iters {
+                    let mut a1 = [arg_ptr(&mut qs_p), arg_ptr(&mut sc_p), arg_ptr(&mut x_p), arg_ptr(&mut part_p), arg_ptr(&mut ki), arg_ptr(&mut ni)];
+                    hip.launch(hip.kernel(sk_name), ((n / 32) as u32, 3, 1), (128, 1, 1), 0, &mut a1)?;
+                    let mut a2 = [arg_ptr(&mut part_p), arg_ptr(&mut res_p), arg_ptr(&mut out_p), arg_ptr(&mut ni), arg_ptr(&mut mi)];
+                    hip.launch(hip.kernel("pq2_0_gemv_sk3_reduce"), (((n + 255) / 256) as u32, m as u32, 1), (256, 1, 1), 0, &mut a2)?;
+                }
+                hip.sync()?;
+                let us_sk = ta.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                println!("  [PTQ1 SK3] {name:24} M={m:3}: {us_sk:7.1} us | {:6.1} GB/s (x{count:2} = {:.2} ms, delta = {:+.2} ms)", (w_bytes as f64) / (us_sk * 1e3), (us_sk * count as f64) / 1000.0, ((us_sk - us) * count as f64) / 1000.0);
+            }
+        }
+    }
+    println!(
+        "  [64L SUMMARY] M=1:   PQ2={:.2}ms | PTQ1={:.2}ms",
+        gemv_ms_total[0], ptq1_ms_total[0]
+    );
+    println!(
+        "  [64L SUMMARY] M=4:   PQ2={:.2}ms | PTQ1={:.2}ms",
+        gemv_ms_total[1], ptq1_ms_total[1]
+    );
+    println!(
+        "  [64L SUMMARY] M=5:   PQ2={:.2}ms | PTQ1={:.2}ms",
+        gemv_ms_total[2], ptq1_ms_total[2]
+    );
+    println!(
+        "  [64L SUMMARY] M=6:   PTQ1_GEMV={:.2}ms | PTQ1_WMMA16={:.2}ms",
+        ptq1_ms_total[3], ptq1_wmma_m67[0]
+    );
+    println!(
+        "  [64L SUMMARY] M=7:   PTQ1_GEMV={:.2}ms | PTQ1_WMMA16={:.2}ms",
+        ptq1_ms_total[4], ptq1_wmma_m67[1]
+    );
+    println!(
+        "  [64L SUMMARY] M=480: PQ2={:.2}ms | PTQ1_WMMA={:.2}ms",
+        gemv_ms_total[3], ptq1_ms_total[5]
+    );
 
     // Profile full 64-layer non-GEMV verify & prefill breakdown for M = 1, 4, 5, 480
     println!("\n[profile] Full 64-layer Verify & Prefill Breakdown (M=1, M=4, M=5, M=480):");
@@ -1011,12 +1645,12 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
         );
     }
 
-    // Profile TRUE 16-layer COLD Q8_0 Split-K Decode Attention (2.28 GB GDDR6, zero L2 reuse!)
-    println!("\n[profile] TRUE 16-Layer COLD Q8_0 Split-K Decode Attention (ctx=65536, M=1, M=4, M=5):");
-    let q_buf = hip.alloc_zeroed(5 * 24 * 256 * 4)?;
-    let part_o = hip.alloc_zeroed(5 * 24 * 128 * 256 * 4)?;
-    let part_ml = hip.alloc_zeroed(5 * 24 * 128 * 2 * 4)?;
-    let attn_out = hip.alloc_zeroed(5 * 24 * 256 * 4)?;
+    // Profile TRUE 16-layer COLD Q8_0 Split-K Decode Attention (up to 3.42 GB GDDR6, zero L2 reuse!)
+    println!("\n[profile] TRUE 16-Layer COLD Q8_0 Split-K Decode Attention (18K..96K, M=1, M=4..7):");
+    let q_buf = hip.alloc_zeroed(7 * 24 * 256 * 4)?;
+    let part_o = hip.alloc_zeroed(7 * 24 * 128 * 256 * 4)?;
+    let part_ml = hip.alloc_zeroed(7 * 24 * 128 * 2 * 4)?;
+    let attn_out = hip.alloc_zeroed(7 * 24 * 256 * 4)?;
     let kv_pos_dev = hip.alloc_zeroed(16)?;
     hip.sync()?;
     let kvp = [65535i32];
@@ -1036,23 +1670,25 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             vss.push(hip.alloc_zeroed(stride * 4 * 8 * 2)?);
         }
         hip.sync()?;
-        for &(ctx_sk, m_sk, ns_val, use_wmma) in &[
-            (18432usize, 4u32, 15i32, true),
-            (18432, 4, 30, true),
-            (18432, 4, 45, true),
-            (18432, 4, 60, true),
-            (18432, 5, 30, true),
-            (18432, 5, 60, true),
-            (32768, 4, 15, true),
-            (32768, 4, 30, true),
-            (32768, 4, 45, true),
-            (32768, 4, 60, true),
-            (65536, 1, 60, false),
-            (65536, 4, 30, true),
-            (65536, 4, 45, true),
-            (65536, 4, 60, true),
-            (65536, 5, 30, true),
-            (65536, 5, 60, true),
+        for &(ctx_sk, m_sk, ns_val, mode) in &[
+            (18432usize, 4u32, 30i32, 1u8),
+            (18432, 6, 30, 1),
+            (18432, 6, 60, 1),
+            (32768, 4, 30, 1),
+            (32768, 5, 30, 1),
+            (32768, 6, 30, 1),
+            (32768, 6, 60, 1),
+            (65536, 1, 60, 0),
+            (65536, 4, 30, 1),
+            (65536, 4, 60, 1),
+            (65536, 6, 30, 1),
+            (65536, 6, 60, 1),
+            (98304, 4, 30, 1),
+            (98304, 5, 30, 1),
+            (98304, 6, 30, 1),
+            (98304, 6, 60, 1),
+            (98304, 7, 30, 1),
+            (98304, 7, 60, 1),
         ] {
             let kvp = [(ctx_sk - 1) as i32];
             hip.upload(&kv_pos_dev, &kvp)?;
@@ -1071,11 +1707,17 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
                 for l in 0..16 {
                     let mut kc_p = kqs[l].ptr(); let mut ks_p = kss[l].ptr();
                     let mut vc_p = vqs[l].ptr(); let mut vs_p = vss[l].ptr();
-                    if !use_wmma {
+                    if mode == 0 {
                         let mut a1 = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut kvp_p), arg_ptr(&mut ns), arg_ptr(&mut max_ctx_i32)];
                         hip.launch(hip.kernel("full_attn_gqa_splitk"), (4, ns as u32, 1), (192, 1, 1), 0, &mut a1)?;
                     } else {
-                        let (wk, wthr) = if m_sk <= 2 { ("full_attn_gqa_splitk_wmma_g1", 128u32) } else { ("full_attn_gqa_splitk_wmma_g2", 256u32) };
+                        let (wk, wthr) = if m_sk <= 2 {
+                            ("full_attn_gqa_splitk_wmma_g1", 128u32)
+                        } else if m_sk <= 5 {
+                            ("full_attn_gqa_splitk_wmma_g2", 256u32)
+                        } else {
+                            ("full_attn_gqa_splitk_wmma_g3", 384u32)
+                        };
                         let mut a1 = [arg_ptr(&mut q_p), arg_ptr(&mut kc_p), arg_ptr(&mut ks_p), arg_ptr(&mut vc_p), arg_ptr(&mut vs_p), arg_ptr(&mut po_p), arg_ptr(&mut pml_p), arg_ptr(&mut kvp_p), arg_ptr(&mut ns), arg_ptr(&mut max_ctx_i32), arg_ptr(&mut mi)];
                         hip.launch(hip.kernel(wk), (4, ns as u32, 1), (wthr, 1, 1), 0, &mut a1)?;
                     }
@@ -1092,7 +1734,7 @@ fn run_profile(hip: &HipContext) -> Result<(), String> {
             hip.sync()?;
             let ms_16l = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
             let eff_gbps = kv_bytes_16l / (ms_16l * 1e6);
-            let tag = if use_wmma { "WMMA  " } else { "SCALAR" };
+            let tag = if mode == 0 { "SCALAR" } else { "WMMA  " };
             println!(
                 "  ctx={ctx_sk:5} M={m_sk} {tag} splits={ns_val:2}: {:6.1} us/layer | x16 = {ms_16l:6.2} ms | COLD KV_BW = {eff_gbps:5.1} GB/s ({:.2} ms/q)",
                 ms_16l * 1000.0 / 16.0, ms_16l / (m_sk as f64)
@@ -1286,11 +1928,12 @@ fn main() -> Result<(), String> {
     let gguf = GgufFile::open(&args.model_path)?;
     let tok = Tokenizer::from_gguf(&gguf)?;
     let use_mtp = args.mtp_draft > 0;
-    let model = BonsaiModel::load(&hip, &gguf, use_mtp)?;
+    let model = BonsaiModel::load(&hip, &gguf, use_mtp, args.weight_pack)?;
     let load_sec = t0.elapsed().as_secs_f64();
     let (free_after, _) = hip.mem_info()?;
     eprintln!(
-        "[load] Repacked & uploaded 27B PQ2_0{} in {:.2}s (VRAM used: {:.2} GB, free: {:.2} GB)",
+        "[load] Repacked & uploaded 27B {}{} in {:.2}s (VRAM used: {:.2} GB, free: {:.2} GB)",
+        args.weight_pack.as_str().to_uppercase(),
         if model.mtp.is_some() { " + MTP(blk.64)" } else { "" },
         load_sec,
         (free_b.saturating_sub(free_after)) as f64 / 1e9,
@@ -1342,23 +1985,26 @@ fn main() -> Result<(), String> {
         let ctx_len = if args.ctx_len_set {
             args.ctx_len
         } else {
-            // Auto-size server context (up to 131072, 8192-aligned) accounting for Windows WDDM
-            // desktop/app VRAM (~1.3 GiB not subtracted by hipMemGetInfo), GDN state, scratch,
-            // and the lazy ctx=2048 side slot so Windows Task Manager keeps >= 1.5 GiB free.
+            // Auto-size server context (up to 131072, 8192-aligned) accounting for:
+            //   1. Exact GDN state + snap_slots=7 rollback buffers + verify scratch
+            //   2. Actual BonsaiState scratch + HIP allocator overhead (~720 MB)
+            //   3. Lazy ctx=2048 side slot allocated on first background/title request (~560 MB)
+            //   4. Windows WDDM desktop/browser/UI VRAM (~1.5 GiB, NOT subtracted by hipMemGetInfo)
+            //      plus >= 2.2 GiB real free VRAM headroom in Task Manager even after side slot!
             let enable_mtp_alloc = model.mtp.is_some() && args.mtp_draft > 0;
             let enable_snaps = enable_mtp_alloc || args.lookup_draft > 0;
             let kv_layers: u64 = if enable_mtp_alloc { 17 } else { 16 };
             let bytes_per_tok: u64 = kv_layers * 2 * 4 * (256 + 16); // Q8_0 K+V + FP16 scales
             let gdn_elem: u64 = if args.fp32_ssm { 4 } else { 2 };
             let gdn_ssm_copies: u64 = if enable_snaps { 3 } else { 2 }; // live + alt + prompt ckpt
-            let gdn_conv_copies: u64 = if enable_snaps { 7 } else { 2 }; // live + 5 snaps + prompt ckpt
-            let verify_buf_bytes: u64 = if enable_snaps { 10_000_000 } else { 0 };
+            let gdn_conv_copies: u64 = if enable_snaps { (MAX_MTP_DRAFT + 3) as u64 } else { 2 }; // live + 7 snaps + prompt ckpt
+            let verify_buf_bytes: u64 = if enable_snaps { 22_000_000 } else { 0 };
             let gdn_bytes: u64 = gdn_ssm_copies * (48 * 48 * 128 * 128 * gdn_elem)
                 + gdn_conv_copies * (48 * 10240 * 3 * 4)
                 + verify_buf_bytes;
-            let scratch_bytes: u64 = 480_000_000;
-            let side_slot_reserve: u64 = if args.fp32_ssm { 500_000_000 } else { 420_000_000 };
-            let wddm_and_free_headroom: u64 = 3_200_000_000; // ~1.35 GB WDDM desktop + >=1.85 GB free
+            let scratch_bytes: u64 = 720_000_000;
+            let side_slot_reserve: u64 = if args.fp32_ssm { 560_000_000 } else { 460_000_000 };
+            let wddm_and_free_headroom: u64 = 3_950_000_000; // ~1.5 GiB WDDM/apps + >=2.2 GiB real free
             let non_kv_total =
                 gdn_bytes + scratch_bytes + side_slot_reserve + wddm_and_free_headroom;
             let auto_ctx = hip
@@ -1371,7 +2017,7 @@ fn main() -> Result<(), String> {
                 })
                 .unwrap_or(65536);
             eprintln!(
-                "[state] Auto-selected default ctx={} (reserving WDDM + side slot + >=1.5 GiB free VRAM; pass -c <N> to override)",
+                "[state] Auto-selected default ctx={} (reserving scratch + side slot + WDDM + >=2.2 GiB real free VRAM; pass -c <N> to override)",
                 auto_ctx
             );
             auto_ctx
@@ -1384,8 +2030,10 @@ fn main() -> Result<(), String> {
             default_top_k: args.top_k,
             default_top_p: args.top_p,
             default_min_p: args.min_p,
+            default_presence_penalty: args.presence_penalty,
             default_seed: args.seed,
             mtp_draft: args.mtp_draft,
+            max_verify_m: args.max_verify_m,
             lookup_draft: args.lookup_draft,
             use_graph: args.use_graph,
             fp32_ssm: args.fp32_ssm,
@@ -1499,8 +2147,14 @@ fn main() -> Result<(), String> {
         top_k: args.top_k,
         top_p: args.top_p,
         min_p: args.min_p,
+        presence_penalty: args.presence_penalty,
         seed: args.seed,
     });
+    state.reset_presence_bitmap(&hip)?;
+    if !greedy && sampler.supports_gpu_topk() {
+        let sp0 = SamplingParamsDev::from_config(&sampler.cfg, 0);
+        state.upload_sampling_params(&hip, &sp0)?;
+    }
 
     // Helper: populate a [count, 5120] GPU embedding buffer from prefill slice [range_start .. range_end)
     let fill_prefill_embd = |dst_ptr: *mut std::ffi::c_void,
@@ -1614,6 +2268,10 @@ fn main() -> Result<(), String> {
         hip.download(&mut state.host_logits, &state.logits)?;
         sampler.sample(&state.host_logits)
     };
+    sampler.mark_present(next_tok);
+    if !greedy && args.presence_penalty != 0.0 {
+        state.commit_presence_tokens(&hip, &[next_tok])?;
+    }
     let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
     eprintln!(
         "[prefill] {} tokens in {:.1} ms ({:.1} tok/s)",
@@ -1847,7 +2505,8 @@ fn main() -> Result<(), String> {
             // Step A: Hybrid Prompt-Lookup + MTP drafting!
             let mtp_kv_base = state.mtp_kv_pos;
             let n_lead = pending_mtp_toks.len();
-            let avail_k = MAX_MTP_DRAFT.min(args.ctx_len.saturating_sub(state.kv_pos + 2));
+            let eff_max_m = args.max_verify_m.clamp(active_mtp + 1, MAX_MTP_DRAFT + 1);
+            let avail_k = (eff_max_m - 1).min(args.ctx_len.saturating_sub(state.kv_pos + 2));
             let hybrid_drafts = if greedy && lookup_cooldown == 0 && avail_k >= 2 {
                 draft_prompt_lookup_strong(&lookup_hist, next_tok, avail_k, 2, |t| {
                     tok.is_stop_token(t)
@@ -1877,6 +2536,69 @@ fn main() -> Result<(), String> {
                 )?;
                 drafts = hybrid_drafts;
                 mtp_lookup_rounds += 1;
+            } else if active_mtp == 3 && (greedy || use_gpu_topk) {
+                let sp_dev = if greedy {
+                    None
+                } else {
+                    let ctr = sampler.next_philox_counter();
+                    Some(SamplingParamsDev::from_config(&sampler.cfg, ctr))
+                };
+                let s1 = mtp_draft_stage1(
+                    &hip,
+                    &model,
+                    &mut state,
+                    &pending_mtp_toks,
+                    &pending_mtp_pos,
+                    greedy,
+                    sp_dev.as_ref(),
+                    args.use_graph,
+                )?;
+
+                drafts = Vec::with_capacity(eff_max_m - 1);
+                let mut hit_stop = false;
+                let mut cum_p3 = 1.0f32;
+                for s in 0..3 {
+                    let dt = s1.tokens[s];
+                    drafts.push(dt);
+                    if !greedy {
+                        cum_p3 *= s1.q_chosen[s];
+                        draft_probs.push(s1.q_probs[s].clone());
+                    } else {
+                        cum_p3 *= s1.p_max[s];
+                    }
+                    if tok.is_stop_token(dt) {
+                        hit_stop = true;
+                        break;
+                    }
+                }
+
+                if !hit_stop {
+                    let avail_after_3 = args
+                        .ctx_len
+                        .saturating_sub(state.kv_pos + 5)
+                        .min(args.ctx_len.saturating_sub(state.mtp_kv_pos));
+                    let ext = choose_stage2_ext(eff_max_m, avail_after_3, cum_p3);
+                    if ext > 0 {
+                        let s2 = mtp_draft_stage2(
+                            &hip,
+                            &model,
+                            &mut state,
+                            ext,
+                            greedy,
+                            args.use_graph,
+                        )?;
+                        for e in 0..ext {
+                            let dt = s2.tokens[e];
+                            drafts.push(dt);
+                            if !greedy {
+                                draft_probs.push(s2.q_probs[e].clone());
+                            }
+                            if tok.is_stop_token(dt) {
+                                break;
+                            }
+                        }
+                    }
+                }
             } else {
                 drafts = Vec::with_capacity(active_mtp);
                 if !greedy {
@@ -1905,7 +2627,7 @@ fn main() -> Result<(), String> {
                     d
                 } else {
                     hip.download(&mut state.host_logits, &state.logits)?;
-                    let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                    let (d, qp) = sampler.sample_with_probs_with_spec(&state.host_logits, &[]);
                     let p0 = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
                     cum_p *= p0;
                     draft_probs.push(qp);
@@ -1913,12 +2635,11 @@ fn main() -> Result<(), String> {
                 };
                 drafts.push(d0);
 
-                // Chain remaining draft steps (confidence-gated M=5 extension at cum_p >= 0.65)
                 let max_chain = if !greedy
                     && active_mtp == 3
-                    && state.kv_pos + MAX_MTP_DRAFT + 1 < args.ctx_len
+                    && state.kv_pos + eff_max_m < args.ctx_len
                 {
-                    MAX_MTP_DRAFT
+                    eff_max_m - 1
                 } else {
                     active_mtp
                 };
@@ -1953,7 +2674,7 @@ fn main() -> Result<(), String> {
                         d
                     } else {
                         hip.download(&mut state.host_logits, &state.logits)?;
-                        let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                        let (d, qp) = sampler.sample_with_probs_with_spec(&state.host_logits, &drafts);
                         let ps = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
                         cum_p *= ps;
                         draft_probs.push(qp);
@@ -2044,7 +2765,12 @@ fn main() -> Result<(), String> {
                     } else {
                         Some(draft_probs[j].as_slice())
                     };
-                    if let Some(repl) = sampler.verify_draft_stochastic(row, drafts[j], dp) {
+                    if let Some(repl) = sampler.verify_draft_stochastic_with_spec(
+                        row,
+                        &drafts[0..j],
+                        drafts[j],
+                        dp,
+                    ) {
                         rej_tok = Some(repl);
                         break;
                     }
@@ -2052,9 +2778,12 @@ fn main() -> Result<(), String> {
                 }
                 match rej_tok {
                     Some(t) => t,
-                    None => sampler.sample(
-                        &state.host_logits_batch[k_draft * N_VOCAB..(k_draft + 1) * N_VOCAB],
-                    ),
+                    None => sampler
+                        .sample_with_probs_with_spec(
+                            &state.host_logits_batch[k_draft * N_VOCAB..(k_draft + 1) * N_VOCAB],
+                            &drafts[0..k_draft],
+                        )
+                        .0,
                 }
             };
             mtp_accepted += n_acc;
@@ -2098,6 +2827,7 @@ fn main() -> Result<(), String> {
 
             // Emit accepted drafts + bonus token
             let mut stopped = false;
+            let mut newly_committed = Vec::with_capacity(n_acc + 1);
             for j in 0..n_acc {
                 if generated_tokens >= args.max_tokens
                     || !emit_token(drafts[j], &mut generated_tokens)
@@ -2105,11 +2835,20 @@ fn main() -> Result<(), String> {
                     stopped = true;
                     break;
                 }
+                newly_committed.push(drafts[j]);
             }
             if !stopped && generated_tokens < args.max_tokens {
                 if !emit_token(bonus_tok, &mut generated_tokens) {
                     stopped = true;
+                } else {
+                    newly_committed.push(bonus_tok);
                 }
+            }
+            if !greedy && args.presence_penalty != 0.0 && !newly_committed.is_empty() {
+                for &t in &newly_committed {
+                    sampler.mark_present(t);
+                }
+                state.commit_presence_tokens(&hip, &newly_committed)?;
             }
             if stopped {
                 break;

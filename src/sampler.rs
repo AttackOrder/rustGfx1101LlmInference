@@ -3,12 +3,38 @@
 #![allow(dead_code)]
 
 pub const GPU_TOPK_MAX: usize = 32;
+pub const PRESENCE_BITMAP_WORDS: usize = (248_320 + 31) / 32;
 
+/// Bit-exact CPU mirror of GPU `philox4x32_10_f32` (Salmon et al. SC11) for deterministic
+/// testing and exact parity verification.
+#[inline]
+pub fn philox4x32_10_f32(key0: u32, key1: u32, ctr0: u32, ctr1: u32) -> f32 {
+    let (mut c0, mut c1, mut c2, mut c3) = (ctr0, ctr1, 0u32, 0u32);
+    let (mut k0, mut k1) = (key0, key1);
+    for _ in 0..10 {
+        let p0 = (0xD251_1F53u64).wrapping_mul(c0 as u64);
+        let p1 = (0xCD9E_8D57u64).wrapping_mul(c2 as u64);
+        let lo0 = p0 as u32;
+        let hi0 = (p0 >> 32) as u32;
+        let lo1 = p1 as u32;
+        let hi1 = (p1 >> 32) as u32;
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 = k0.wrapping_add(0x9E37_79B9u32);
+        k1 = k1.wrapping_add(0xBB67_AE85u32);
+    }
+    ((c0 >> 8) as f32) * (1.0 / 16_777_216.0)
+}
+
+#[derive(Clone, Copy)]
 pub struct SamplerConfig {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
     pub min_p: f32,
+    pub presence_penalty: f32,
     pub seed: u64,
 }
 
@@ -19,6 +45,7 @@ impl Default for SamplerConfig {
             top_k: 20,
             top_p: 0.95,
             min_p: 0.05,
+            presence_penalty: 0.0,
             seed: 42,
         }
     }
@@ -27,6 +54,8 @@ impl Default for SamplerConfig {
 pub struct Sampler {
     pub cfg: SamplerConfig,
     rng_state: u64,
+    presence_bitmap: Vec<u32>,
+    pub philox_counter: u32,
 }
 
 impl Sampler {
@@ -35,7 +64,35 @@ impl Sampler {
         Self {
             cfg,
             rng_state: seed,
+            presence_bitmap: vec![0u32; PRESENCE_BITMAP_WORDS],
+            philox_counter: 0,
         }
+    }
+
+    #[inline]
+    pub fn mark_present(&mut self, tok: u32) {
+        let w = (tok as usize) >> 5;
+        if w < self.presence_bitmap.len() {
+            self.presence_bitmap[w] |= 1u32 << (tok & 31);
+        }
+    }
+
+    #[inline]
+    pub fn is_present(&self, tok: u32) -> bool {
+        let w = (tok as usize) >> 5;
+        w < self.presence_bitmap.len() && ((self.presence_bitmap[w] >> (tok & 31)) & 1) != 0
+    }
+
+    #[inline]
+    pub fn presence_bitmap(&self) -> &[u32] {
+        &self.presence_bitmap
+    }
+
+    #[inline]
+    pub fn next_philox_counter(&mut self) -> u32 {
+        let c = self.philox_counter;
+        self.philox_counter = self.philox_counter.wrapping_add(1);
+        c
     }
 
     #[inline]
@@ -61,10 +118,34 @@ impl Sampler {
     }
 
     /// Compute normalized filtered probability distribution `(token_id, prob)` after
-    /// `top_k`, `temperature`, `min_p`, and `top_p`. Probabilities sum to 1.0.
-    pub fn filtered_probs(&self, logits: &[f32]) -> Vec<(u32, f32)> {
+    /// optional `presence_penalty` (committed bitmap + `spec_tokens`), `top_k`, `temperature`,
+    /// `min_p`, and `top_p`. Probabilities sum to 1.0.
+    pub fn filtered_probs_with_spec(&self, logits: &[f32], spec_tokens: &[u32]) -> Vec<(u32, f32)> {
+        let pen = self.cfg.presence_penalty;
+        let has_pen = pen != 0.0;
+        let read_v = |i: usize, raw: f32| -> f32 {
+            if !has_pen {
+                return raw;
+            }
+            let tid = i as u32;
+            if self.is_present(tid) || spec_tokens.contains(&tid) {
+                raw - pen
+            } else {
+                raw
+            }
+        };
+
         if self.cfg.temperature <= 1e-6 {
-            return vec![(Self::argmax(logits), 1.0f32)];
+            let mut best_i = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &raw) in logits.iter().enumerate() {
+                let v = read_v(i, raw);
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            return vec![(best_i as u32, 1.0f32)];
         }
 
         let top_k = if self.cfg.top_k == 0 || self.cfg.top_k > logits.len() {
@@ -76,15 +157,16 @@ impl Sampler {
         // Fast top-k scan without sorting the entire 248k vocab
         let mut top: Vec<(u32, f32)> = Vec::with_capacity(top_k + 1);
         let mut min_in_top = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
+        for (i, &raw) in logits.iter().enumerate() {
+            let v = read_v(i, raw);
             if top.len() < top_k {
                 top.push((i as u32, v));
                 if top.len() == top_k {
-                    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     min_in_top = top.last().unwrap().1;
                 }
             } else if v > min_in_top {
-                let pos = top.partition_point(|x| x.1 >= v);
+                let pos = top.partition_point(|x| x.1 > v || (x.1 == v && x.0 < i as u32));
                 if pos < top_k {
                     top.pop();
                     top.insert(pos, (i as u32, v));
@@ -92,7 +174,7 @@ impl Sampler {
                 }
             }
         }
-        top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let inv_t = 1.0 / self.cfg.temperature;
         let max_l = top[0].1;
@@ -136,6 +218,10 @@ impl Sampler {
             }
         }
         probs
+    }
+
+    pub fn filtered_probs(&self, logits: &[f32]) -> Vec<(u32, f32)> {
+        self.filtered_probs_with_spec(logits, &[])
     }
 
     pub fn sample_from_probs(&mut self, probs: &[(u32, f32)]) -> u32 {
@@ -229,11 +315,30 @@ impl Sampler {
         self.sample_from_probs(&probs)
     }
 
-    /// Sample a draft token `d ~ q` and return `(d, q)` for exact speculative verification.
-    pub fn sample_with_probs(&mut self, logits: &[f32]) -> (u32, Vec<(u32, f32)>) {
-        let probs = self.filtered_probs(logits);
+    pub fn sample_with_probs_with_spec(
+        &mut self,
+        logits: &[f32],
+        spec_tokens: &[u32],
+    ) -> (u32, Vec<(u32, f32)>) {
+        let probs = self.filtered_probs_with_spec(logits, spec_tokens);
         let tok = self.sample_from_probs(&probs);
         (tok, probs)
+    }
+
+    /// Sample a draft token `d ~ q` and return `(d, q)` for exact speculative verification.
+    pub fn sample_with_probs(&mut self, logits: &[f32]) -> (u32, Vec<(u32, f32)>) {
+        self.sample_with_probs_with_spec(logits, &[])
+    }
+
+    pub fn verify_draft_stochastic_with_spec(
+        &mut self,
+        target_logits: &[f32],
+        spec_tokens: &[u32],
+        draft_tok: u32,
+        draft_probs: Option<&[(u32, f32)]>,
+    ) -> Option<u32> {
+        let p = self.filtered_probs_with_spec(target_logits, spec_tokens);
+        self.verify_draft_stochastic_probs(&p, draft_tok, draft_probs)
     }
 
     fn verify_draft_stochastic_probs(

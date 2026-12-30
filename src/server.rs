@@ -10,9 +10,10 @@
 
 use crate::hip::HipContext;
 use crate::model::{
-    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, argmax_logits_gpu, decode_step_m1,
-    draft_prompt_lookup, draft_prompt_lookup_strong, forward_mtp_step, forward_trunk_from_x,
-    launch_embed_tokens, topk32_logits_gpu, verify_batch_mtp,
+    BonsaiModel, BonsaiState, MAX_MTP_DRAFT, N_EMBD, N_VOCAB, SamplingParamsDev, argmax_logits_gpu,
+    choose_stage2_ext, decode_step_m1, draft_prompt_lookup, draft_prompt_lookup_strong,
+    forward_mtp_step, forward_trunk_from_x, launch_embed_tokens, mtp_draft_stage1,
+    mtp_draft_stage2, topk32_logits_gpu, verify_batch_mtp,
 };
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
@@ -36,8 +37,10 @@ pub struct ServerConfig {
     pub default_top_k: usize,
     pub default_top_p: f32,
     pub default_min_p: f32,
+    pub default_presence_penalty: f32,
     pub default_seed: u64,
     pub mtp_draft: usize,
+    pub max_verify_m: usize,
     pub lookup_draft: usize,
     pub use_graph: bool,
     pub fp32_ssm: bool,
@@ -121,6 +124,7 @@ pub fn run_server(
             &hip,
             &model,
             if enable_mtp_alloc { cfg.mtp_draft } else { 0 },
+            cfg.max_verify_m,
             if enable_mtp_alloc { 0 } else { cfg.lookup_draft },
         )?;
         let vram_msg = hip
@@ -461,6 +465,8 @@ struct ChatCompletionsReq {
     #[serde(default)]
     min_p: Option<f32>,
     #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
     max_completion_tokens: Option<usize>,
@@ -493,6 +499,8 @@ struct CompletionsReq {
     top_k: Option<usize>,
     #[serde(default)]
     min_p: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
@@ -1168,6 +1176,7 @@ struct GenParams {
     top_k: usize,
     top_p: f32,
     min_p: f32,
+    presence_penalty: f32,
     seed: u64,
     stops: Vec<String>,
 }
@@ -1519,9 +1528,17 @@ where
         top_k: params.top_k,
         top_p: params.top_p,
         min_p: params.min_p,
+        presence_penalty: params.presence_penalty,
         seed: params.seed,
     });
     let use_gpu_topk = sampler.supports_gpu_topk();
+    state.reset_presence_bitmap(hip).map_err(|e| (500, e))?;
+    if !greedy && use_gpu_topk {
+        let sp0 = SamplingParamsDev::from_config(&sampler.cfg, 0);
+        state
+            .upload_sampling_params(hip, &sp0)
+            .map_err(|e| (500, e))?;
+    }
 
     let mut next_tok = if greedy {
         argmax_logits_gpu(hip, state, 1).map_err(|e| (500, e))?[0]
@@ -1534,6 +1551,12 @@ where
             .map_err(|e| (500, e))?;
         sampler.sample(&state.host_logits)
     };
+    sampler.mark_present(next_tok);
+    if !greedy && params.presence_penalty != 0.0 {
+        state
+            .commit_presence_tokens(hip, &[next_tok])
+            .map_err(|e| (500, e))?;
+    }
     let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
 
     if active_mtp > 0 {
@@ -1650,6 +1673,12 @@ where
                         .map_err(|e| (500, e))?;
                     sampler.sample(&state.host_logits)
                 };
+                sampler.mark_present(next_tok);
+                if !greedy && params.presence_penalty != 0.0 {
+                    state
+                        .commit_presence_tokens(hip, &[next_tok])
+                        .map_err(|e| (500, e))?;
+                }
 
                 if !emit_tid(next_tok, &mut generated_tokens) {
                     finish_reason = "stop";
@@ -1830,7 +1859,8 @@ where
                 // In greedy mode, exact 4-gram prompt lookup drafts up to 4 copied tokens in ~10 us
                 // with a ~0.08 ms KV-only blk.64 catch-up. At temp > 0, keep stochastic blk.64 MTP
                 // so Leviathan acceptance uses min(1, p/q) rather than deterministic p(d).
-                let avail_k = MAX_MTP_DRAFT.min(state.max_ctx.saturating_sub(state.kv_pos + 2));
+                let eff_max_m = cfg.max_verify_m.clamp(active_mtp + 1, MAX_MTP_DRAFT + 1);
+                let avail_k = (eff_max_m - 1).min(state.max_ctx.saturating_sub(state.kv_pos + 2));
                 let hybrid_drafts = if greedy && lookup_cooldown == 0 && avail_k >= 2 {
                     draft_prompt_lookup_strong(&lookup_hist, next_tok, avail_k, 2, |t| {
                         tok.is_stop_token(t)
@@ -1861,6 +1891,73 @@ where
                     .map_err(|e| (500, e))?;
                     drafts = hybrid_drafts;
                     spec_lookup_rounds += 1;
+                } else if active_mtp == 3 && (greedy || use_gpu_topk) {
+                    // Two-Stage Static Chained Draft HIP Graphs (1 host sync for Stage 1 base 3 drafts,
+                    // optional 1 host sync for Stage 2 +1/+2/+3 confidence-gated extension!)
+                    let sp_dev = if greedy {
+                        None
+                    } else {
+                        let ctr = sampler.next_philox_counter();
+                        Some(SamplingParamsDev::from_config(&sampler.cfg, ctr))
+                    };
+                    let s1 = mtp_draft_stage1(
+                        hip,
+                        model,
+                        state,
+                        &pending_mtp_toks,
+                        &pending_mtp_pos,
+                        greedy,
+                        sp_dev.as_ref(),
+                        cfg.use_graph,
+                    )
+                    .map_err(|e| (500, e))?;
+
+                    drafts = Vec::with_capacity(eff_max_m - 1);
+                    let mut hit_stop = false;
+                    let mut cum_p3 = 1.0f32;
+                    for s in 0..3 {
+                        let dt = s1.tokens[s];
+                        drafts.push(dt);
+                        if !greedy {
+                            cum_p3 *= s1.q_chosen[s];
+                            draft_probs.push(s1.q_probs[s].clone());
+                        } else {
+                            cum_p3 *= s1.p_max[s];
+                        }
+                        if tok.is_stop_token(dt) {
+                            hit_stop = true;
+                            break;
+                        }
+                    }
+
+                    if !hit_stop {
+                        let avail_after_3 = state
+                            .max_ctx
+                            .saturating_sub(state.kv_pos + 5)
+                            .min(state.max_ctx.saturating_sub(state.mtp_kv_pos));
+                        let ext = choose_stage2_ext(eff_max_m, avail_after_3, cum_p3);
+                        if ext > 0 {
+                            let s2 = mtp_draft_stage2(
+                                hip,
+                                model,
+                                state,
+                                ext,
+                                greedy,
+                                cfg.use_graph,
+                            )
+                            .map_err(|e| (500, e))?;
+                            for e in 0..ext {
+                                let dt = s2.tokens[e];
+                                drafts.push(dt);
+                                if !greedy {
+                                    draft_probs.push(s2.q_probs[e].clone());
+                                }
+                                if tok.is_stop_token(dt) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 } else {
                     drafts = Vec::with_capacity(active_mtp);
                     if !greedy {
@@ -1891,7 +1988,7 @@ where
                     } else {
                         hip.download(&mut state.host_logits, &state.logits)
                             .map_err(|e| (500, e))?;
-                        let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                        let (d, qp) = sampler.sample_with_probs_with_spec(&state.host_logits, &[]);
                         let p0 = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
                         cum_p *= p0;
                         draft_probs.push(qp);
@@ -1899,15 +1996,11 @@ where
                     };
                     drafts.push(d0);
 
-                    // Confidence-gated MTP extension at temp > 0:
-                    //   - Always draft at least `active_mtp` tokens (no early-exit starving t/v).
-                    //   - Extend active_mtp==3 -> 4 (M=5) ONLY when cumulative draft prob >= 0.65
-                    //     (high-confidence tool calls, JSON, dates, code -> up to 5 tokens/verify!).
                     let max_chain = if !greedy
                         && active_mtp == 3
-                        && state.kv_pos + MAX_MTP_DRAFT + 1 < state.max_ctx
+                        && state.kv_pos + eff_max_m < state.max_ctx
                     {
-                        MAX_MTP_DRAFT
+                        eff_max_m - 1
                     } else {
                         active_mtp
                     };
@@ -1944,7 +2037,8 @@ where
                         } else {
                             hip.download(&mut state.host_logits, &state.logits)
                                 .map_err(|e| (500, e))?;
-                            let (d, qp) = sampler.sample_with_probs(&state.host_logits);
+                            let (d, qp) =
+                                sampler.sample_with_probs_with_spec(&state.host_logits, &drafts);
                             let ps = qp.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
                             cum_p *= ps;
                             draft_probs.push(qp);
@@ -2034,7 +2128,12 @@ where
                         } else {
                             Some(draft_probs[j].as_slice())
                         };
-                        if let Some(repl) = sampler.verify_draft_stochastic(row, drafts[j], dp) {
+                        if let Some(repl) = sampler.verify_draft_stochastic_with_spec(
+                            row,
+                            &drafts[0..j],
+                            drafts[j],
+                            dp,
+                        ) {
                             rej_tok = Some(repl);
                             break;
                         }
@@ -2042,9 +2141,12 @@ where
                     }
                     match rej_tok {
                         Some(t) => t,
-                        None => sampler.sample(
-                            &state.host_logits_batch[k_draft * N_VOCAB..(k_draft + 1) * N_VOCAB],
-                        ),
+                        None => sampler
+                            .sample_with_probs_with_spec(
+                                &state.host_logits_batch[k_draft * N_VOCAB..(k_draft + 1) * N_VOCAB],
+                                &drafts[0..k_draft],
+                            )
+                            .0,
                     }
                 };
                 spec_accepted += n_acc;
@@ -2075,6 +2177,22 @@ where
                         finish_reason = "stop";
                         stopped = true;
                     }
+                }
+
+                // Commit ONLY actually accepted/emitted tokens to presence bitmap (rejected drafts untouched!)
+                if !greedy && params.presence_penalty != 0.0 {
+                    let mut newly_committed = Vec::with_capacity(n_commit + 1);
+                    for j in 0..n_commit {
+                        sampler.mark_present(drafts[j]);
+                        newly_committed.push(drafts[j]);
+                    }
+                    if !stopped {
+                        sampler.mark_present(bonus_tok);
+                        newly_committed.push(bonus_tok);
+                    }
+                    state
+                        .commit_presence_tokens(hip, &newly_committed)
+                        .map_err(|e| (500, e))?;
                 }
 
                 if n_commit < k_draft {
@@ -2243,6 +2361,9 @@ fn handle_chat_completions(
         top_k: req.top_k.unwrap_or(cfg.default_top_k),
         top_p: req.top_p.unwrap_or(cfg.default_top_p),
         min_p: req.min_p.unwrap_or(cfg.default_min_p),
+        presence_penalty: req
+            .presence_penalty
+            .unwrap_or(cfg.default_presence_penalty),
         seed: req.seed.unwrap_or(cfg.default_seed),
         stops: req.stop.map(|s| s.into_vec()).unwrap_or_default(),
     };
@@ -2739,6 +2860,9 @@ fn handle_completions(
         top_k: req.top_k.unwrap_or(cfg.default_top_k),
         top_p: req.top_p.unwrap_or(cfg.default_top_p),
         min_p: req.min_p.unwrap_or(cfg.default_min_p),
+        presence_penalty: req
+            .presence_penalty
+            .unwrap_or(cfg.default_presence_penalty),
         seed: req.seed.unwrap_or(cfg.default_seed),
         stops: req.stop.map(|s| s.into_vec()).unwrap_or_default(),
     };

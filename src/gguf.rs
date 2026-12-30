@@ -13,6 +13,7 @@ pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_Q4_0: u32 = 2;
 pub const GGML_TYPE_BF16: u32 = 30;
 pub const GGML_TYPE_PQ2_0: u32 = 142;
+pub const GGML_TYPE_PTQ1_0: u32 = 143;
 
 #[derive(Debug, Clone)]
 pub enum MetaValue {
@@ -225,6 +226,11 @@ pub fn tensor_byte_size(dims: &[u64], ggml_type: u32) -> Result<usize, String> {
             // 128 elements per block, 34 bytes per block (fp16 d + 32 bytes qs)
             assert!(dims[0] % 128 == 0);
             Ok(((nelem / 128) * 34) as usize)
+        }
+        GGML_TYPE_PTQ1_0 => {
+            // 128 elements per block, 28 bytes per block (24 B qs + 2 B qh + fp16 d)
+            assert!(dims[0] % 128 == 0);
+            Ok(((nelem / 128) * 28) as usize)
         }
         other => Err(format!("Unsupported GGML tensor type {other}")),
     }
